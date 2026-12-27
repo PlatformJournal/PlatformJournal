@@ -1,0 +1,154 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+The fastest database query is the one you never run. The fastest network request is the one that never leaves the device. Caching — storing a copy of data closer to where it will be needed, so future requests can skip the expensive original work — is the single most effective performance technique in web development, and also one of the easiest to get subtly wrong. Done well, it turns a struggling application into one that feels instant and costs a fraction as much to run. Done carelessly, it serves stale prices, leaks one user's data to another, and collapses under its own weight the moment traffic spikes.
+
+This article maps the caching landscape layer by layer, from the browser to the database, explains the core strategies and invalidation patterns, and gives practical rules for choosing lifetimes, keys, and headers. Whether you run a small site or a large platform, the principles are the same; only the scale changes.
+
+## Why caching works: locality and repetition
+
+Caching rests on two observations about real workloads. First, popularity is skewed: a small fraction of pages, products, and queries accounts for most traffic. Second, requests repeat: the same data is asked for again and again within short windows. A homepage rendered ten thousand times an hour rarely changes ten thousand times an hour. If you can render it once and serve the copy, you have converted ten thousand units of work into one.
+
+The performance gap caching exploits is enormous. Reading from memory takes nanoseconds to microseconds. A database query on the same network takes milliseconds. A cross-continent request takes tens or hundreds of milliseconds. Each cache layer moves data one step closer to the user and one step further from the expensive origin, and the savings compound.
+
+<Callout title="The two hard problems">
+There is an old joke that the two hard problems in computer science are cache invalidation, naming things, and off-by-one errors. The joke survives because invalidation really is the hard part. Storing copies is easy; knowing when a copy has stopped being true is where systems earn their complexity.
+</Callout>
+
+## The layers of a web cache
+
+A modern request passes through several potential caches. Each layer has different reach, lifetime, and risk.
+
+| Layer | Where it lives | Typical contents | Shared between users |
+| --- | --- | --- | --- |
+| Browser cache | User device | Static assets, pages | No |
+| CDN edge cache | Points of presence worldwide | Assets, cacheable HTML and API responses | Yes |
+| Reverse proxy / gateway | In front of your servers | Full responses | Yes |
+| Application cache | In-process memory | Computed values, fragments | Per server instance |
+| Distributed cache | Redis or Memcached cluster | Sessions, query results, objects | Yes, across instances |
+| Database cache | Buffer pool inside the database | Data pages, query plans | Yes |
+
+The closer a cache sits to the user, the more latency it saves and the less control you have over it. Browser caches are effectively beyond recall once stored, which is why far-future expiry is reserved for fingerprinted assets whose URL changes when content changes. Server-side caches you control completely, but they only save backend work, not network distance. A sensible architecture uses several layers deliberately rather than one layer accidentally.
+
+## HTTP caching: the free performance you already own
+
+HTTP has a rich, standardised caching model built into every browser and CDN. Using it correctly is often the highest-return work available, because it requires headers, not infrastructure.
+
+The central header is Cache-Control. Its directives tell caches what they may store and for how long:
+
+```http
+Cache-Control: public, max-age=31536000, immutable
+```
+
+That line, served with a fingerprinted asset such as app.a1b2c3.js, tells every cache to keep the file for a year and never revalidate it. Because the filename contains a content hash, a changed file gets a new URL, and staleness becomes impossible. This pattern — immutable, content-addressed assets — is the foundation of fast static delivery.
+
+For HTML pages and API responses that change, shorter lifetimes with revalidation are appropriate:
+
+```http
+Cache-Control: public, max-age=60, stale-while-revalidate=300
+ETag: "v42-9f2c"
+```
+
+The ETag is a validator: on the next request the client sends If-None-Match with that value, and if the resource is unchanged the server replies 304 Not Modified with no body. The stale-while-revalidate directive lets a cache serve a slightly stale copy instantly while refreshing it in the background, trading a bounded amount of freshness for consistently fast responses. Its sibling, stale-if-error, lets caches keep serving during origin outages — a quiet resilience win.
+
+Two distinctions matter enormously. Public means shared caches such as CDNs may store the response; private means only the end user's browser may. Anything personalised — account pages, anything depending on cookies or authorisation — must be private or no-store, and getting this wrong is a data-leak incident, not a performance bug. And no-cache does not mean do not store; it means store but revalidate before use. No-store is the directive that forbids storage entirely.
+
+<Callout title="Vary: the header that prevents subtle disasters" tone="orange">
+If a response differs by language, encoding, or any request header, declare it with the Vary header. Without Vary: Accept-Language, a CDN may cache the French version of a page and serve it to everyone. Caches key on the URL by default; Vary tells them what else belongs in the key.
+</Callout>
+
+## CDN caching: moving content to the user
+
+A content delivery network places cache servers in cities around the world, so a user in Dhaka or Denver fetches content from a nearby edge node instead of a distant origin. For static assets this is uncontroversial and hugely effective. The interesting decisions concern dynamic content: product pages, article pages, and API responses that are identical for most visitors can often be cached at the edge for seconds to minutes, absorbing traffic spikes that would otherwise flatten the origin.
+
+Edge caching pairs naturally with cache tags or surrogate keys: when an article is edited, you purge by tag and every edge copy disappears within moments, instead of waiting for expiry. Where purging is unavailable, short TTLs plus stale-while-revalidate approximate the same effect. The guiding principle is to cache at the edge everything that is public and shared, and to keep personalised fragments out of the cached shell — a pattern sometimes called dynamic assembly, where the page skeleton is cached and user-specific pieces are fetched separately.
+
+## Application-level caching patterns
+
+Inside the application, four patterns cover most needs.
+
+### Cache-aside (lazy loading)
+
+The application checks the cache first; on a miss it loads from the database, stores the result, and returns it. This is the most common pattern because it is simple and only caches data that is actually requested.
+
+```javascript
+async function getProduct(id) {
+  const key = `product:${id}`;
+  const cached = await redis.get(key);
+  if (cached) return JSON.parse(cached);
+
+  const product = await db.products.findById(id);
+  await redis.set(key, JSON.stringify(product), 'EX', 300);
+  return product;
+}
+```
+
+The weakness is the cold miss: the first request after expiry pays full price, and if many requests arrive simultaneously they may all miss and stampede the database — a problem addressed below.
+
+### Read-through and write-through
+
+With read-through, the cache itself loads from the origin on a miss, hiding that logic from the application. With write-through, writes go to the cache and the database together, so cached data is never stale with respect to writes the application made. Write-through costs write latency and caches data that may never be read, but it gives strong freshness for read-heavy, write-light data.
+
+### Write-behind (write-back)
+
+Writes land in the cache and are flushed to the database asynchronously. This is the fastest write path and the riskiest: if the cache dies before flushing, acknowledged writes are lost. It suits counters, metrics, and other data where loss is tolerable or reconstructable, and almost nothing else.
+
+### Refresh-ahead
+
+Popular entries are refreshed in the background before they expire, so users never see a miss. Combined with stale-while-revalidate semantics, this keeps hot keys permanently warm. It wastes some work refreshing entries nobody asks for again, so it is best reserved for known-hot data.
+
+| Pattern | Freshness | Complexity | Best for |
+| --- | --- | --- | --- |
+| Cache-aside | TTL-bound | Low | General-purpose reads |
+| Write-through | Strong for app writes | Medium | Read-heavy reference data |
+| Write-behind | Weak, lossy on failure | High | Counters, telemetry |
+| Refresh-ahead | High for hot keys | Medium | Homepages, hot listings |
+
+## Invalidation: TTLs, deletion, and versioning
+
+Every cache entry eventually becomes wrong. You have three tools for dealing with that moment.
+
+**Time-to-live (TTL)** is the simplest: entries expire after a fixed age. Choosing the TTL is choosing your maximum staleness. A 60-second TTL on a product page means prices can be a minute behind reality — often fine, sometimes not. TTLs are the safety net under every other strategy, because they bound how wrong things can get even when invalidation logic fails.
+
+**Explicit invalidation** deletes or updates entries when the underlying data changes. It gives immediate freshness but couples writers to cache structure: every code path that changes a product must remember every key that embeds product data. Miss one path — a bulk import, an admin script, a second service — and stale data survives until TTL.
+
+**Versioned keys** sidestep deletion by changing the key when data changes: product:123:v42 becomes product:123:v43, and old entries simply expire unread. Versioning is elegant for derived data and asset URLs, at the cost of orphaned entries consuming memory until eviction.
+
+In practice, mature systems combine all three: versioned keys for assets, explicit invalidation for important entities, and modest TTLs everywhere as the backstop.
+
+## Cache stampedes and how to survive them
+
+When a hot key expires, hundreds of concurrent requests can miss simultaneously and all hit the database with the same expensive query — the thundering herd, or cache stampede. The database, suddenly doing the work the cache existed to prevent, slows down, which makes more requests pile up, and a routine expiry becomes an outage.
+
+Defences include request coalescing, where one request rebuilds the entry while others wait or serve stale; probabilistic early expiration, where entries refresh slightly before their TTL with probability rising as expiry approaches; and simply serving stale data while a single background refresh runs, which is exactly what stale-while-revalidate formalises at the HTTP layer. For truly hot keys, refresh-ahead removes the cliff entirely.
+
+## What to cache, and what never to cache
+
+Good candidates share three traits: read far more often than written, expensive to produce, and tolerant of brief staleness. Product catalogues, article pages, configuration, feature flags, rendered fragments, expensive aggregations, and third-party API responses all qualify.
+
+Never cache, in shared caches, anything tied to identity: account data, personalised recommendations keyed without the user, responses to authorised requests, and anything containing secrets. Be equally careful with negative results — caching a not-found response is legitimate and useful, but with a short TTL, or you will hide newly created content. And beware caching errors: a transient failure cached for an hour becomes a self-inflicted outage. Cache failures briefly or not at all, and prefer stale-if-error for resilience.
+
+## Sizing, eviction, and hit rate
+
+A cache is a memory budget spent where it saves the most work. When it fills, something must leave: least-recently-used eviction is the standard policy, on the theory that recent use predicts future use. The metric that tells you whether the budget is well spent is the hit rate — the fraction of requests served from cache — but read it alongside what a miss costs. A 90 percent hit rate on cheap queries and a 50 percent rate on the one query that melts the database is a failure wearing a good average. Measure hit rate per key family, watch eviction rates for signs the cache is too small, and remember that a cache with a near-perfect hit rate on data nobody needed was wasted memory.
+
+## A practical rollout plan
+
+1. Fingerprint static assets and serve them with long, immutable Cache-Control headers through a CDN. This is free speed with no staleness risk.
+2. Add ETag or Last-Modified validators to dynamic responses so revalidation is cheap.
+3. Cache public HTML and API responses at the edge with short TTLs and stale-while-revalidate; keep personalised data out of shared caches.
+4. Introduce a distributed cache for the most expensive repeated queries, using cache-aside with jittered TTLs — randomising expiry slightly so keys do not all expire in the same second.
+5. Add stampede protection on hot keys, explicit invalidation on writes, and dashboards for hit rate, evictions, and origin load.
+6. Revisit TTLs with real data: lengthen where staleness went unnoticed, shorten where it caused complaints.
+
+## Key takeaways
+
+- Caching exploits skewed popularity and repeated requests; each layer — browser, CDN, proxy, application, distributed cache, database — trades control for proximity.
+- HTTP caching with Cache-Control, ETags, and stale-while-revalidate is standardised, free performance; fingerprinted immutable assets eliminate staleness entirely.
+- Public versus private is a security boundary: personalised responses must never enter shared caches, and Vary declares what belongs in the cache key.
+- Cache-aside is the default application pattern; write-through, write-behind, and refresh-ahead suit narrower needs.
+- Invalidation combines TTLs as a safety net, explicit deletion for freshness, and versioned keys to avoid deletion races.
+- Hot-key expiry causes stampedes; coalescing, early refresh, and serving stale while revalidating keep expiry boring.
+- Judge a cache by the cost of its misses, not just its hit rate, and never cache identity-bound data in shared layers.
+
+<ToolLinks tools={[{name:'Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure connection speed before and after caching changes'}, {name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Inspect Cache-Control and ETag headers on live responses'}, {name:'CSS Minifier',url:'https://meridianparagon.com/css-minifier',note:'Shrink stylesheets so cached assets load even faster'}, {name:'JavaScript Minifier',url:'https://meridianparagon.com/javascript-minifier',note:'Reduce script size for long-lived cached bundles'}, {name:'Image Compressor',url:'https://meridianparagon.com/image-compressor',note:'Compress images before serving them through a CDN'}]} />
