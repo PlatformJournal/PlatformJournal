@@ -1,0 +1,101 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+You write `total = price * quantity + tax`, press build, and a moment later a program runs on a processor that understands none of those words. The CPU does not know what a variable is. It does not know what multiplication of named values means, what a function is, or where one statement ends and the next begins. It knows only a narrow stream of encoded instructions: load this value from memory, multiply these registers, store the result, jump if zero. A compiler is the translator that bridges that gap — and it does so not in one leap, but through a carefully staged pipeline in which your program is repeatedly rewritten into forms that are easier to analyse, easier to optimise, and finally possible to execute.
+
+This article walks that pipeline from end to end: lexing, parsing, semantic analysis, intermediate representation, optimisation, and code generation. Along the way we will see why compilers are structured the way they are, where most of their cleverness actually lives, and why the same architecture shows up in everything from Rust and Go to the JavaScript engine inside your browser.
+
+## Why a pipeline at all?
+
+Translation could, in principle, be done in a single pass from characters to machine code, and some early compilers came close. Modern compilers split the work because each stage asks a different kind of question, and each question is easier to answer with the right representation in hand. Is this sequence of characters a valid number? That is a lexical question. Does this expression group the way the grammar says? That is a syntactic question. Is this variable declared, and do the types line up? That is a semantic question. Can this computation be done more cheaply? That is an optimisation question. Which registers should hold which values on this specific processor? That is a code generation question.
+
+Splitting the pipeline also buys modularity. A compiler with a clean intermediate representation can support many source languages with many front ends and many target processors with many back ends, sharing everything in the middle. That is exactly how LLVM works: Clang, Rust, Swift, and dozens of other front ends all emit LLVM IR, and LLVM's back ends turn that IR into code for x86, ARM, RISC-V, WebAssembly, and more. The pipeline is not just an organisational convenience; it is the reason modern language ecosystems can exist at all.
+
+| Stage | Input | Output | Core question |
+| --- | --- | --- | --- |
+| Lexing | Character stream | Tokens | What are the smallest meaningful pieces? |
+| Parsing | Tokens | Abstract syntax tree | How do the pieces nest and group? |
+| Semantic analysis | Syntax tree | Annotated, checked tree | Does it make sense? Are types consistent? |
+| IR generation | Checked tree | Intermediate representation | How do we express this uniformly? |
+| Optimisation | IR | Better IR | Can we compute the same result more cheaply? |
+| Code generation | Optimised IR | Machine code | How does this processor do it best? |
+
+## Lexing: turning characters into tokens
+
+The first stage, lexical analysis or lexing, reads raw characters and groups them into tokens: keywords, identifiers, numbers, strings, operators, and punctuation. Whitespace and comments are usually discarded here, because they matter to humans but not to the grammar. The lexer is essentially a pattern matcher, typically implemented as a finite-state machine, and it works greedily: given `quantity>=10`, it must produce the identifier `quantity`, the operator `>=`, and the number `10`, not `>` followed by `=`.
+
+Lexing sounds trivial until you meet real languages. Is `a-b` a subtraction or an identifier with a hyphen? (In most languages, subtraction; in CSS, it can be an identifier.) Does `1..10` mean the number `1.` followed by `.10`, or the integer `1`, a range operator `..`, and `10`? Rust and Ruby have both had to answer questions like this. Template strings, regular expression literals in JavaScript — where `/` can mean division or the start of a regex depending on context — and significant whitespace in Python all push complexity into what looks like the simplest stage.
+
+A good lexer also tracks source positions for every token: file, line, and column. Those positions flow through the entire pipeline so that when something goes wrong three stages later, the compiler can point at the exact characters you wrote. The quality of a compiler's error messages is largely decided by how carefully positions and context are preserved from this first step onward.
+
+```text
+Source:  total = price * quantity + 42
+
+Tokens:  IDENT(total)  ASSIGN  IDENT(price)  STAR
+         IDENT(quantity)  PLUS  NUMBER(42)
+```
+
+## Parsing: recovering structure from a flat stream
+
+Tokens arrive as a flat sequence, but programs are not flat. Expressions nest, blocks contain statements, and statements contain expressions. Parsing rebuilds that hierarchy according to the language grammar, producing an abstract syntax tree, or AST. For our example, the parser must know that multiplication binds tighter than addition, so the tree groups `price * quantity` together and adds `42` to the result — not the other way around. Precedence and associativity rules, which feel like trivia when you learn a language, are load-bearing decisions encoded in this stage.
+
+Parsers come in two broad families. Recursive descent parsers are hand-written functions, one per grammar rule, and are favoured by many modern compilers because they give precise control over error recovery and messages. Parser generators such as yacc, Bison, and ANTLR instead derive a parser from a grammar description. Both produce the same kind of tree; the difference is in how the code is authored and how gracefully it fails.
+
+<Callout title="Concrete vs abstract syntax trees">
+A concrete syntax tree records everything, including parentheses and punctuation. An abstract syntax tree keeps only what matters for meaning: the multiplication node, its two operands, and the addition above it. Parentheses vanish because the tree shape already encodes the grouping they expressed. Everything downstream works with the abstract form.
+</Callout>
+
+## Semantic analysis: does this program make sense?
+
+A program can be grammatically perfect and still meaningless. `colour = colour + 1` parses beautifully even if `colour` was never declared. Semantic analysis walks the tree and checks the rules the grammar cannot express: name resolution (which declaration does each identifier refer to, given scopes and shadowing?), type checking (can these values be added? does this function receive the argument types it expects?), and language-specific rules such as definite assignment, borrow checking in Rust, or exhaustiveness of pattern matching.
+
+This is also where compilers earn their reputation as helpful or hostile. A type error can be reported as a cryptic mismatch between internal type representations, or as a clear explanation showing what was expected, what was found, and where each came from. The difference is engineering effort in this stage: keeping provenance for types, suggesting likely fixes, and not cascading one mistake into fifty follow-on errors.
+
+## Intermediate representation: the compiler's lingua franca
+
+Rather than generating machine code directly from the AST, compilers lower the program into an intermediate representation, or IR. IR is deliberately simpler than the source language: complex constructs such as loops, classes, and exceptions are decomposed into basic blocks of simple operations connected by jumps. A common form is static single assignment, or SSA, in which each variable is assigned exactly once and merges are made explicit with special phi nodes. SSA sounds restrictive, but it makes data flow explicit — every use points back to one unambiguous definition — which makes optimisation dramatically easier to reason about.
+
+Our running example might lower to something like this:
+
+```text
+%1 = load price
+%2 = load quantity
+%3 = mul %1, %2
+%4 = add %3, 42
+store total, %4
+```
+
+IR is also the great decoupling point. Everything before it is language-specific; everything after it is target-specific or shared. A new language gets decades of optimisation work for free by emitting good IR. A new processor gets every language at once by adding one back end. When people say a language is "built on LLVM", this is the bargain they mean.
+
+## Optimisation: same meaning, less work
+
+Optimisation transforms IR into equivalent IR that runs faster, uses less memory, or both. The catalogue is enormous, but a few families do most of the work. Constant folding evaluates expressions at compile time: `2 * 60 * 24` becomes `2880` before the program ever runs. Dead code elimination removes computations whose results are never used. Common subexpression elimination notices that `a * b` was already computed and reuses it. Inlining replaces a function call with the function's body, removing call overhead and, more importantly, exposing the body to further optimisation in context. Loop optimisations hoist invariant computations out of loops, unroll iterations, and sometimes vectorise operations so one instruction processes several values at once.
+
+The golden rule is that optimisation must preserve observable behaviour. That constraint is subtler than it sounds. Floating-point arithmetic is not associative, so reassociating `(a + b) + c` into `a + (b + c)` can change results and is forbidden unless the programmer opts in. A load from memory cannot be moved across a store that might alias it. Volatile and atomic accesses have ordering rules. Much of optimiser engineering is really proof engineering: demonstrating, for each transformation, that no legal program can tell the difference.
+
+Optimisation also runs in passes, repeatedly, because each transformation creates opportunities for others. Inlining exposes constants; constant folding simplifies branches; simplified branches make code dead; dead code removal enables more inlining. Compilers iterate until the gains flatten out or the compile-time budget runs out — which is why release builds take longer, and why optimisation levels such as `-O2` and `-O3` exist as explicit trade-offs between compile time and run time.
+
+<Callout title="Optimisation is where compilers get dangerous" tone="orange">
+Every optimisation is a bet that the transformation preserves meaning for all inputs, including the weird ones. Compiler bugs in this stage are especially nasty because the source code looks correct, the program misbehaves only at higher optimisation levels, and the fault lies in a tool most developers treat as ground truth. This is why serious compilers are tested with fuzzers that generate millions of random programs and check that optimised and unoptimised builds agree.
+</Callout>
+
+## Code generation: meeting the actual processor
+
+The final stage turns optimised IR into machine code for a specific target, and it has three hard sub-problems. Instruction selection chooses which processor instructions implement each IR operation — a multiply might become a single `imul`, or a shift-and-add sequence if that is cheaper. Register allocation decides which values live in the processor's small set of fast registers and which spill to memory, a problem that is NP-hard in general and solved with sophisticated heuristics and graph colouring. Instruction scheduling reorders operations to keep the processor's pipelines busy, respecting data dependencies while hiding memory latency.
+
+## Putting it together
+
+Follow `total = price * quantity + 42` one last time. The lexer splits it into tokens and remembers where each came from. The parser builds a tree that respects precedence. Semantic analysis confirms the names exist and the types can be multiplied and added. Lowering produces SSA-style IR with explicit temporaries. The optimiser folds constants, removes anything unused, and inlines what it can. Code generation picks instructions, allocates registers, schedules for the pipeline, and emits bytes the CPU will execute without ever knowing your variable names.
+
+None of this is magic, but the composition is remarkable: millions of lines of compiler engineering stand behind the half-second between pressing build and running your program. Understanding the pipeline pays off practically, too. It explains why some errors are syntax errors and others are type errors, why optimisation flags change behaviour only when there is a bug somewhere, why build times grow, and why a language's error messages, speed, and tooling all trace back to decisions made in these stages.
+
+## Key takeaways
+
+- Compilers translate through a pipeline — lexing, parsing, semantic analysis, IR generation, optimisation, code generation — because each stage answers a different question with the representation best suited to it.
+- Lexing groups characters into tokens and records source positions; parsing rebuilds hierarchy into an abstract syntax tree using grammar, precedence, and associativity rules.
+- Semantic analysis resolves names, checks types, and enforces rules the grammar cannot express; its quality largely determines how helpful a compiler's errors feel.
+- Intermediate representation, often in SSA form, decouples languages from targets — the reason LLVM front ends and back ends can be mixed and matched.
+- Optimisation rewrites IR into cheaper equivalent IR through folding, elimination, inlining, and loop transforms, always under the constraint of preserving observable behaviour.
+- Code generation solves instruction selection, register allocation, and scheduling for a specific processor, followed by linking; JIT compilers run the same pipeline at run time with profile data.
+
+<ToolLinks tools={[{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format source code cleanly before reading or sharing it'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test the patterns lexers use to recognise tokens'}, {name:'JSON to Code',url:'https://meridianparagon.com/json-to-code',note:'Generate typed code structures from JSON data'}, {name:'Binary Hex Text Converter',url:'https://meridianparagon.com/binary-hex-text-converter',note:'See text as the binary and hex values machines store'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare two versions of code line by line'}]} />

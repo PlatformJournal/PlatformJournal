@@ -1,0 +1,119 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every modern AI system you have heard of — image recognisers, speech transcribers, large language models — is, at its core, a neural network trained by the same algorithm: backpropagation. The idea is old. It was popularised in 1986 by Rumelhart, Hinton, and Williams, and it answers a question that sounds almost philosophical: when a network of millions of adjustable numbers makes a mistake, how much blame belongs to each number, and in which direction should each one move to do better next time? Backpropagation answers that question exactly, efficiently, and for every parameter at once, using nothing more exotic than the chain rule from calculus.
+
+This article builds the picture visually. We will start with a single artificial neuron, stack neurons into layers, watch information flow forward to produce a prediction, measure the error, and then run the blame backwards through the network. By the end, gradient descent, learning rates, vanishing gradients, and the reason deep networks needed new tricks to train at all should feel like natural consequences of one elegant mechanism.
+
+## A neuron is a weighted vote with a bend
+
+An artificial neuron does three things. It receives numbers from the previous layer, multiplies each by a weight that expresses how much that input matters, adds a bias term that shifts the total, and passes the result through a non-linear activation function. In symbols, for inputs x, weights w, and bias b, the neuron computes a = f(w·x + b), where w·x is the dot product of weights and inputs.
+
+The weights are the knowledge. A neuron in an image network might give large positive weight to pixels forming a vertical edge and negative weight to everything else, so it fires only when that pattern appears. The activation function supplies the bend: without it, stacking layers would collapse into a single linear transformation, and the network could never represent curves, boundaries, or the tangled decision surfaces real problems require. The modern default, ReLU, is almost comically simple — output the input if it is positive, otherwise output zero — yet that one kink, composed across millions of neurons, is enough to approximate nearly any function.
+
+| Activation | Formula | Where it is used |
+| --- | --- | --- |
+| ReLU | max(0, x) | Hidden layers of most networks |
+| Sigmoid | 1 / (1 + e^-x) | Binary outputs, gates |
+| Tanh | (e^x − e^-x) / (e^x + e^-x) | Older recurrent networks |
+| Softmax | e^x / sum of e^x over classes | Multi-class output layer |
+| GELU | smooth ReLU variant | Transformers and language models |
+
+## Layers turn features into features
+
+A network organises neurons into layers. The input layer holds the raw data: pixel intensities, token embeddings, sensor readings. Hidden layers transform those numbers into increasingly abstract features — edges become textures, textures become parts, parts become objects — and the output layer produces the answer: class probabilities through softmax, a single number for regression, or a distribution over the next token.
+
+The forward pass is just repeated matrix multiplication. Each layer computes a = f(Wa_prev + b), where W is the weight matrix connecting the layer to its predecessor. GPUs exist in AI largely because this operation — enormous matrices multiplied in parallel — is exactly what graphics hardware was built to do. A forward pass through a large language model is billions of multiply-add operations, yet conceptually it is the same three steps per neuron, repeated at scale.
+
+Before training, weights start as small random numbers. A randomly initialised network predicts nonsense, which is fine: training is the process of nudging every weight, example by example, from nonsense towards competence. The question is how to compute the nudges.
+
+## The loss function turns mistakes into a number
+
+Learning needs a score for wrongness. A loss function compares the network's prediction with the correct answer and returns a single number: low when the prediction is good, high when it is bad. For classification, cross-entropy loss penalises confident wrong answers heavily and rewards probability placed on the correct class. For regression, mean squared error penalises the square of the difference, so large errors hurt disproportionately.
+
+Picture the loss as a landscape over the space of all possible weight settings — a surface with billions of dimensions, where every point is a complete configuration of the network and its height is how badly that configuration performs. Training is a walk downhill on that landscape. Gradient descent takes steps opposite to the gradient, the vector pointing in the direction of steepest increase: w := w − η∇L, where η, the learning rate, controls step size. Too small and training crawls; too large and it overshoots, bouncing around or diverging entirely.
+
+The catch is computing ∇L: the derivative of the loss with respect to every weight in the network. A network with a billion weights needs a billion derivatives, and computing each one separately by trial and error would be hopeless. This is the problem backpropagation solves.
+
+<Callout title="Why not just try small changes?">
+Numerical differentiation — wiggle one weight, measure the loss change, repeat — needs one full forward pass per weight. For a billion-weight model that is a billion forward passes per training step. Backpropagation gets every derivative in roughly the cost of one extra forward pass. That efficiency is the entire reason deep learning is practical.
+</Callout>
+
+## Backpropagation: the chain rule, organised
+
+Backpropagation is the chain rule applied systematically from the output backwards. The loss depends on the output layer's activations; those depend on the previous layer's activations and the connecting weights; those depend on the layer before, and so on back to the inputs. The chain rule says the derivative of the loss with respect to any weight is a product of local derivatives along the path from that weight to the loss.
+
+The algorithm has a beautiful symmetry with the forward pass. Forward, each layer sends activations to the next. Backward, each layer receives an error signal — technically the gradient of the loss with respect to its activations, often written δ — and does two things with it: it computes gradients for its own weights, and it passes a transformed error signal to the layer before. For a layer with weights W, the weight gradient is the outer product of the incoming error and the activations that were fed forward, which is why frameworks cache activations during the forward pass. The signal passed backwards is W transposed times δ, multiplied element-wise by the derivative of the activation function.
+
+A tiny example makes it concrete. Suppose a single neuron computes z = wx + b, outputs a = sigmoid(z), and the loss is L = ½(a − y)² for target y. The chain rule gives dL/dw = (a − y) · a(1 − a) · x: the error, times the sigmoid's derivative, times the input. Each factor has a meaning. If the prediction is already correct, the error term is zero and nothing changes. If the neuron is saturated — a near 0 or 1 — the derivative term shrinks and learning slows. And weights attached to larger inputs receive larger updates, because they influenced the output more.
+
+```python
+import numpy as np
+
+# One tiny network: 2 inputs -> 3 hidden (ReLU) -> 1 output (sigmoid)
+np.random.seed(0)
+W1, b1 = np.random.randn(2, 3) * 0.5, np.zeros(3)
+W2, b2 = np.random.randn(3, 1) * 0.5, np.zeros(1)
+
+x = np.array([[0.5, -0.2]])   # one training example
+y = np.array([[1.0]])         # its target
+
+def sigmoid(z): return 1 / (1 + np.exp(-z))
+
+for step in range(200):
+    # Forward pass: cache activations for the backward pass
+    h = np.maximum(0, x @ W1 + b1)          # hidden activations
+    a = sigmoid(h @ W2 + b2)                # prediction
+    loss = 0.5 * np.sum((a - y) ** 2)
+
+    # Backward pass: error signals flow right to left
+    d_a = (a - y) * a * (1 - a)             # dL/d(output pre-activation)
+    d_W2, d_b2 = h.T @ d_a, d_a.sum(axis=0)
+    d_h = (d_a @ W2.T) * (h > 0)            # through weights, then ReLU gate
+    d_W1, d_b1 = x.T @ d_h, d_h.sum(axis=0)
+
+    # Gradient descent step
+    lr = 0.5
+    W1 -= lr * d_W1; b1 -= lr * d_b1
+    W2 -= lr * d_W2; b2 -= lr * d_b2
+
+print("prediction:", a, "loss:", loss)
+```
+
+Run this and the prediction climbs towards 1 while the loss falls. Every framework — PyTorch, TensorFlow, JAX — is doing this same dance, with automatic differentiation recording the forward operations so the backward pass can be derived mechanically, and with matrices large enough to need data-centre hardware.
+
+## Batches, epochs, and optimisers
+
+In practice, gradients are averaged over a mini-batch of examples — say 32 or 256 — before each update. Batching smooths the noisy gradient from individual examples, uses parallel hardware efficiently, and gives a tunable trade-off between step quality and step count. One full pass over the training set is an epoch; networks typically train for many epochs, shuffling the data each time.
+
+Plain gradient descent works, but modern training uses optimisers that adapt the step per parameter. Momentum accumulates a velocity so consistent directions accelerate and oscillations cancel. Adam, the workhorse of deep learning, tracks running averages of each gradient and its square, effectively giving every weight its own learning rate. These refinements do not change what backpropagation computes; they change how wisely the gradients are spent.
+
+## When gradients vanish or explode
+
+The backward pass multiplies many local derivatives together, and products of many numbers behave badly at the extremes. If derivatives are consistently below one — sigmoid's derivative peaks at 0.25 — the error signal shrinks exponentially as it travels back through layers, and early layers barely learn. This vanishing gradient problem stalled deep networks for years. If derivatives are above one, the signal explodes instead, and training diverges into NaNs.
+
+The fixes are now standard practice. ReLU's derivative is exactly 1 for active neurons, so signals pass through undiminished. Careful weight initialisation keeps activation scales stable across layers. Batch and layer normalisation re-centre activations during training. Residual connections give the gradient a shortcut path that skips layers entirely, which is why very deep networks — and transformers — train at all. Gradient clipping caps the total norm as a final safety net.
+
+<Callout title="Credit assignment is the deep idea" tone="orange">
+Backpropagation is, at heart, a solution to credit assignment: distributing responsibility for an outcome across every decision that contributed to it. The same pattern — measure the error, propagate blame backwards through a chain of causes — appears in control theory, in how compilers optimise, and arguably in how you debug anything.
+</Callout>
+
+## Overfitting: when memorising beats learning
+
+A sufficiently large network can drive training loss to zero by memorising the examples, noise included, while performing poorly on new data. This is overfitting, and managing it is half the craft. Weight decay penalises large weights, favouring simpler solutions. Dropout randomly silences neurons during training so the network cannot rely on any single pathway. Data augmentation manufactures variety — flipped, cropped, paraphrased examples — and early stopping simply quits while validation performance is still improving. The goal is never the lowest training loss; it is the best generalisation to data the network has never seen.
+
+## Why this still matters
+
+Architectures come and go — perceptrons, convolutional networks, recurrent networks, transformers — but the training loop has remained recognisably the same since 1986: forward pass, loss, backward pass, update. When you hear that a model was trained on trillions of tokens, the literal meaning is that this loop ran trillions of times, each iteration distributing a tiny amount of blame across billions of weights. Understanding backpropagation means understanding the engine under all of it, and it turns AI from magic into mechanism: calculus, linear algebra, and a great deal of arithmetic, organised brilliantly.
+
+## Key takeaways
+
+- A neuron computes a weighted sum plus bias, bent by a non-linear activation; without the bend, depth adds nothing.
+- The forward pass is repeated matrix multiplication, turning raw inputs into layered features and finally a prediction.
+- The loss function scores wrongness as one number, and training is gradient descent on that landscape over all weights.
+- Backpropagation applies the chain rule backwards, computing every weight's gradient in about the cost of one extra forward pass.
+- Mini-batches, momentum, and Adam make gradient steps stable and efficient; ReLU, normalisation, and residual connections keep gradients from vanishing or exploding.
+- Regularisation — weight decay, dropout, augmentation, early stopping — fights overfitting so the network generalises instead of memorising.
+- Every modern AI system, however large, is trained by this same loop: forward, loss, backward, update.
+
+<ToolLinks tools={[{name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through sigmoid, exponentials and gradients by hand'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert model and dataset sizes between KB, MB, GB and TB'}, {name:'CSV to JSON Converter',url:'https://meridianparagon.com/csv-to-json',note:'Turn training data tables into JSON for your experiments'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format and validate model configs and API payloads'}, {name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Clean up training scripts so the maths is easy to read'}]} />

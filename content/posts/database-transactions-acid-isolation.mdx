@@ -1,0 +1,115 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Imagine two customers buying the last seat on a flight at exactly the same moment. Both see one seat remaining, both click "pay", and both receive a confirmation. One of them will discover the problem at the airport. Nothing in that story involves a crashed server or a buggy network; it is what happens when concurrent operations are allowed to interleave without rules. Database transactions exist to impose those rules. A transaction groups a set of reads and writes into a single unit that either happens completely or not at all, and that behaves — to a degree you can choose and pay for — as if it ran alone.
+
+This article explains the classic ACID guarantees, the anomalies that appear when isolation is relaxed, and how modern databases actually implement isolation with locking, multiversion concurrency control, and serializable snapshot isolation. By the end you will be able to read an isolation-level table without guessing, and to choose a level deliberately instead of accepting whatever default your database shipped with.
+
+## What a transaction actually is
+
+A transaction is a sequence of operations bracketed by a beginning and an end: `BEGIN`, some statements, then `COMMIT` to make the changes permanent or `ROLLBACK` to discard them. The classic example is a bank transfer. Money leaves one account and arrives in another; there must never be a moment, visible to anyone or surviving a crash, where the debit exists without the credit.
+
+```sql
+BEGIN;
+
+UPDATE accounts SET balance = balance - 500 WHERE id = 101;
+UPDATE accounts SET balance = balance + 500 WHERE id = 202;
+
+COMMIT;
+```
+
+If the server loses power between the two updates, the database must recover to a state where either both happened or neither did. If a thousand transfers run at once, the final balances must be explainable as some orderly sequence of transfers, not as an accident of timing. Those two demands — atomic recovery and orderly concurrency — are the heart of the subject, and ACID is the vocabulary for discussing them.
+
+## ACID, letter by letter
+
+ACID was coined in the early 1980s to summarise the guarantees of a well-behaved transaction system. Each letter answers a different failure question.
+
+| Property | Question it answers | Typical mechanism |
+| --- | --- | --- |
+| Atomicity | What if the transaction fails halfway? | Undo logging; rollback restores the prior state |
+| Consistency | Can a transaction leave data invalid? | Constraints, foreign keys, triggers checked at commit |
+| Isolation | What do concurrent transactions see of each other? | Locking, MVCC snapshots, validation at commit |
+| Durability | What if the machine crashes after commit? | Write-ahead log flushed to disk before acknowledging |
+
+**Atomicity** means all-or-nothing. The database records enough undo information to reverse partial work, so an aborted transaction leaves no trace. Note that atomicity is about the database's own writes; it cannot unsend an email your application sent mid-transaction, which is why side effects belong after commit.
+
+**Consistency** is the odd one out: it is partly the application's responsibility. The database enforces declared rules — primary keys, unique constraints, foreign keys, check constraints — and guarantees that a transaction moves the data from one valid state to another, provided your code's logic is correct. A transfer that debits twice and credits once is perfectly atomic and durable, and consistently wrong. Consistency is best read as "invariants you declare will hold", not "your program is correct".
+
+**Isolation** defines how much concurrent transactions can observe and interfere with each other. Perfect isolation, called serializability, means the outcome equals some one-at-a-time execution. Weaker levels permit specific anomalies in exchange for speed, and most of this article is about that trade.
+
+**Durability** means a committed transaction survives crashes. The standard technique is a write-ahead log: before data pages are modified on disk, a description of the change is appended to a sequential log and flushed. After a crash, recovery replays the log to restore committed work and rolls back anything incomplete. Durability is also where configuration quietly matters — settings that skip the log flush make commits faster and turn a power cut into data loss.
+
+<Callout title="ACID is a contract, not a feature list">
+Each property is a promise about failure behaviour. When evaluating a database, ask what happens on crash, on abort, and under concurrency — and which of those promises are defaults versus options you must switch on. Many systems offer ACID guarantees that are real but opt-in, scoped to a single partition, or weakened by a performance flag someone set years ago.
+</Callout>
+
+## The anomalies: what weak isolation lets you see
+
+Isolation levels are defined by the anomalies they prevent. Four classic phenomena, plus two subtler ones, cover almost everything you will meet in practice.
+
+A **dirty read** sees another transaction's uncommitted changes. If that transaction later rolls back, you have acted on data that never officially existed. A **non-repeatable read** occurs when you read the same row twice in one transaction and get different values because someone else committed an update in between. A **phantom read** is the set-valued cousin: you run the same query twice and new rows appear that match your condition, inserted by a concurrent transaction.
+
+Two further anomalies matter because they survive surprisingly strong settings. A **lost update** happens when two transactions read the same value, compute a new one, and write it back, with the second write silently overwriting the first — the classic read-modify-write race behind oversold seats and double-spent balances. **Write skew** is subtler still: two transactions each read an overlapping set of rows, each makes a decision that is valid on its own, and together they violate an invariant neither would break alone. Two doctors both check that at least two doctors are on call, both go off duty, and nobody is left. No single row was written by both, so row locks never conflict, yet the result is wrong.
+
+## The four standard isolation levels
+
+The SQL standard defines four levels, each forbidding more anomalies than the last. Real databases implement them with variations, but the ladder is the shared language.
+
+| Level | Dirty read | Non-repeatable read | Phantom | Write skew |
+| --- | --- | --- | --- | --- |
+| Read Uncommitted | Possible | Possible | Possible | Possible |
+| Read Committed | Prevented | Possible | Possible | Possible |
+| Repeatable Read | Prevented | Prevented | Varies by database | Possible |
+| Serializable | Prevented | Prevented | Prevented | Prevented |
+
+**Read Uncommitted** barely deserves the name transaction; it exists for rough analytics where approximate answers are fine. Few systems even implement it distinctly — PostgreSQL, for example, treats it as Read Committed.
+
+**Read Committed** is the default in PostgreSQL, Oracle, and SQL Server. Every statement sees data committed before that statement began. You never see uncommitted work, but two statements in the same transaction can see different worlds, so non-repeatable reads and phantoms remain possible. It is a sane default: fast, rarely blocking, and safe against the worst surprises — provided your code does not assume a stable view across statements.
+
+**Repeatable Read** gives the transaction a stable snapshot. In MySQL's InnoDB it is the default and largely prevents phantoms for locking reads; in PostgreSQL it is implemented as snapshot isolation, which prevents dirty, non-repeatable, and phantom reads but still allows write skew. Same name, meaningfully different guarantees — always check your engine's documentation rather than trusting the label.
+
+**Serializable** is the gold standard: the result must equal some serial execution. Historically it meant heavy locking and poor concurrency. Modern implementations, discussed below, have made it far cheaper, and some teams now run it by default and retry the occasional aborted transaction.
+
+<Callout title="The default is a decision someone else made" tone="orange">
+If you have never set an isolation level, you are running your database vendor's compromise, not your application's requirement. Read Committed is a reasonable compromise, but code that reads a balance, decides, and writes based on that decision needs more — an atomic update, a lock, or a stronger level. Audit the handful of transactions that guard money, inventory, and permissions first.
+</Callout>
+
+## How isolation is implemented: locks and versions
+
+Two families of mechanisms deliver these guarantees. **Locking** (two-phase locking in its strict form) makes transactions claim shared locks to read and exclusive locks to write, holding write locks until commit. Conflicts cause waiting, and waiting can deadlock: two transactions each hold what the other needs, and the database must abort one. Locking is simple to reason about but couples readers to writers, so a long transaction can stall everyone touching the same rows.
+
+**Multiversion concurrency control (MVCC)**, used by PostgreSQL, Oracle, and InnoDB, keeps multiple versions of each row. A transaction reads the version that was current when its snapshot was taken, so readers never block writers and writers never block readers. The cost is housekeeping: old versions must be vacuumed away once no snapshot needs them, and a long-running transaction can pin old versions and bloat tables. Conflicts surface at write time — if you try to update a row that changed since your snapshot, you may wait, re-read, or abort depending on the level.
+
+On top of MVCC, **serializable snapshot isolation (SSI)**, pioneered in research and shipped in PostgreSQL, tracks read-write dependencies between concurrent transactions and aborts one when a dangerous pattern forms that could produce a non-serializable outcome. It delivers true serializability with snapshot-style concurrency, at the price of occasional aborts your application must retry. That retry requirement is the honest cost of strong isolation, and designing idempotent, retryable transaction functions is a core skill in modern data engineering.
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+
+SELECT count(*) FROM doctors WHERE on_call = true;
+-- application checks the count, then:
+UPDATE doctors SET on_call = false WHERE id = 7;
+
+COMMIT;  -- may fail with a serialization error: retry the whole unit
+```
+
+## Transactions beyond a single database
+
+Everything so far assumed one database. Distribute data across machines and the guarantees get expensive. **Two-phase commit** coordinates atomicity across participants — a coordinator asks everyone to prepare, then tells everyone to commit — but it blocks if the coordinator fails mid-protocol, which is why many distributed systems avoid it. Newer designs use consensus protocols such as Raft or Paxos to replicate a transaction log, and some databases offer serializable transactions across shards by assigning global timestamps and validating conflicts. The guarantees are achievable; they are simply paid for in latency, because coordination across a network is bound by round trips and, ultimately, the speed of light.
+
+Where full ACID is too costly, applications use compensating patterns: sagas that undo earlier steps with new transactions, outbox tables that publish events atomically with local writes, and idempotency keys that make retries safe. These are not lesser engineering — they are explicit trades, and the key word is explicit. Problems arise when a system quietly provides weaker guarantees than its developers assume.
+
+## Practical guidance
+
+Keep transactions short; a transaction that waits on a user, an email service, or a slow API holds locks or pins snapshots the whole time. Prefer single atomic statements for read-modify-write work — `UPDATE seats SET taken = taken + 1 WHERE id = 42 AND taken < capacity` — and check the affected row count. Use constraints as the last line of defence: a unique index prevents double-booking even when application logic races. Choose isolation per transaction, not per application; reporting queries and payment flows have different needs. Finally, test under concurrency. Isolation bugs do not appear in single-threaded tests; they appear at 3 a.m. under load, so simulate parallel clients against your critical transactions before production does it for you.
+
+## Key takeaways
+
+- A transaction bundles reads and writes into an all-or-nothing unit; ACID names the promises about failure, validity, concurrency, and crash survival.
+- Atomicity and durability are delivered by logging; consistency depends on your constraints and logic; isolation is a dial, not a switch.
+- Dirty reads, non-repeatable reads, and phantoms are the classic anomalies; lost updates and write skew survive stronger settings and cause real-world bugs.
+- Read Committed is a common default, Repeatable Read means different things in different engines, and Serializable guarantees equivalence to one-at-a-time execution.
+- Locking blocks, MVCC versions, and SSI validates — modern serializable isolation is cheap enough to consider, provided your code retries aborted transactions.
+- Across machines, ACID costs latency; sagas, outboxes, and idempotency keys are deliberate substitutes, not accidents.
+- Short transactions, atomic updates, constraints, and concurrency tests prevent more incidents than any single isolation setting.
+
+<ToolLinks tools={[{name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format and tidy transaction SQL before reviewing it'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Inspect JSON payloads stored in database columns'}, {name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert tabular exports into JSON for seeding tests'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate realistic rows to test concurrent workloads'}, {name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Create unique IDs for idempotency keys and records'}]} />

@@ -1,0 +1,91 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Light travels about 300,000 kilometres per second in a vacuum and roughly two-thirds of that in optical fibre. That sounds fast until you do the arithmetic for a web page: a request from Sydney to a server in Virginia and back covers some 30,000 kilometres of fibre, which physics alone prices at around 150 milliseconds — before routers, queues, TLS handshakes, and server processing add their share. Multiply that by the dozens of requests a modern page makes, and geography becomes your biggest performance problem. Content delivery networks, CDNs, exist to cheat geography: they copy your content to hundreds of locations near your users, so most requests travel a few kilometres instead of across an ocean.
+
+This article explains how CDNs route a request to a nearby edge server, how caching decides what can be served locally, what happens on a cache miss, and how the same infrastructure absorbs attacks, terminates TLS, and increasingly runs code at the edge. Understanding CDNs is understanding why the modern web feels instant despite the speed of light.
+
+## The problem: distance is latency
+
+Every network round trip costs time proportional to distance. A single round trip across a city might take 2 milliseconds; across a continent, 60; across the Pacific, 150 or more. Web protocols multiply round trips: DNS lookup, TCP handshake, TLS handshake, then the request itself — historically four or more round trips before the first byte of content. At intercontinental distances that is over half a second of pure waiting, and mobile networks add radio latency on top.
+
+Bandwidth, by contrast, is comparatively cheap and plentiful. A fat pipe does not help a small request that must cross an ocean four times. This is why performance engineering obsesses over round trips and distance, and why the single most effective optimisation for a global audience is usually to move the content closer to the reader. That is precisely the CDN's job.
+
+## Anatomy of a CDN
+
+A CDN is a distributed network of **edge servers** — also called points of presence — deployed in data centres around the world, often inside internet service providers' own facilities. Your **origin** server, where the authoritative copy of your site lives, sits behind the CDN. When a user requests your page, the request goes to a nearby edge server instead of the origin. If the edge holds a fresh cached copy, it answers immediately. If not, it fetches from the origin (or from an intermediate cache tier), stores a copy, and then answers.
+
+| Component | Role |
+| --- | --- |
+| Origin server | Authoritative source of your content |
+| Edge servers / PoPs | Cache and serve content near users |
+| Mid-tier / shield caches | Aggregate requests so the origin sees fewer misses |
+| Routing layer | Directs each user to a suitable edge location |
+| Control plane | Configuration, cache rules, purging, analytics |
+
+Large CDNs operate thousands of servers across hundreds of cities, and the scale matters: the closer an edge location is to each user, and the more capacity it has, the shorter and more reliable the last leg of the journey. Major providers also peer directly with ISPs, exchanging traffic over private interconnects rather than the congested public internet, which trims both latency and packet loss.
+
+## Getting users to the right edge: anycast and DNS steering
+
+How does a request from Lisbon end up at a Lisbon edge server rather than one in Singapore? Two mechanisms dominate. With **anycast**, the same IP address is announced from many locations at once, and internet routing naturally delivers each packet to a nearby instance. It is elegant, self-healing — if a location withdraws, routing shifts traffic elsewhere — and used heavily by large networks for DNS and HTTP alike.
+
+With **DNS-based steering**, the CDN's authoritative name servers answer each lookup with the address of an edge cluster chosen for that resolver's location, current load, and health. This is flexible but coarse: the resolver's location is a proxy for the user's, and cached DNS answers delay reactions to change. In practice, big CDNs blend both, using anycast to reach a region and load balancing within it to pick a specific machine.
+
+<Callout title="Nearest is not always fastest">
+Geographic distance is only a starting point. Congestion, peering quality, server load, and cache contents all affect real performance, so sophisticated CDNs continuously measure actual latency and throughput from real users and steer accordingly. A slightly farther edge with your content already cached usually beats the closest edge that must fetch from origin.
+</Callout>
+
+## Caching: the decision that makes or breaks a CDN
+
+An edge server can only serve what it is allowed to cache, and for how long. HTTP caching headers are the contract. `Cache-Control: public, max-age=86400` tells shared caches they may store the response for a day. `private` restricts storage to the user's own browser; `no-store` forbids storage entirely, appropriate for banking pages and personalised responses. Validators such as `ETag` let an edge revalidate a stale copy cheaply: it asks the origin whether the content changed and, if not, refreshes the timer without re-downloading the body.
+
+```http
+HTTP/1.1 200 OK
+Content-Type: image/jpeg
+Cache-Control: public, max-age=31536000, immutable
+ETag: "a94f2c1e"
+```
+
+The example above is the ideal for static assets — images, scripts, stylesheets — whose URLs change when the content does, typically by embedding a hash in the filename. A year-long lifetime with `immutable` means the edge essentially never asks the origin again. HTML pages sit at the other extreme: short lifetimes or revalidation, because they reference everything else and change often. The art of CDN configuration is pushing each content type as far toward the cacheable end as correctness allows.
+
+Cache keys decide what counts as "the same" object: usually the URL, sometimes selected headers or cookies. Get this wrong and two failure modes appear. Too broad a key serves one user's personalised page to another — a security incident. Too narrow a key, such as including every tracking parameter, fragments the cache so almost every request misses. Query-string handling, cookie stripping, and device-based variants all live in this delicate space.
+
+## Cache misses, origin shielding, and stampedes
+
+A **cache hit** is served entirely at the edge: fast, cheap, and invisible to your origin. A **cache miss** must fetch from origin, adding the long journey back — but only once, after which nearby users hit the stored copy. Popular content therefore has very high hit ratios, often above 95 percent, and the origin mostly serves the long tail and first requests.
+
+Two refinements protect the origin. **Origin shielding** inserts a mid-tier cache between edges and origin, so a thousand edge locations missing the same object produce one origin fetch instead of a thousand. **Request collapsing** does the same within a single edge: simultaneous misses for one object wait for a single upstream fetch. Without these, a viral moment or a cache expiry on a popular object can stampede the origin with redundant requests at exactly the worst time.
+
+When content changes before its lifetime expires, you **purge** it: an API call instructs edges to discard specific URLs, or everything tagged with a surrogate key — for example, all pages mentioning a product whose price just changed. Purges propagate in seconds on modern networks, which makes aggressive caching safer than it used to be. Stale-while-revalidate is the gentler cousin: serve the slightly stale copy instantly while refreshing it in the background, trading a moment of staleness for consistently low latency.
+
+<Callout title="Personalisation is the enemy of caching" tone="orange">
+A page that says "Hello, Ayesha" cannot be shared from a common cache. The standard escape is to split the page: cache the shared shell at the edge and fetch the personal fragments separately, or personalise in the browser from an API call. Sites that bake identity into every HTML response forfeit most of the CDN's benefit.
+</Callout>
+
+## Beyond caching: TLS, HTTP/2 and 3, and connection reuse
+
+CDNs also accelerate the connection itself. Edge servers terminate TLS near the user, so the expensive handshake happens over a short local path; the edge then talks to the origin over pre-established, multiplexed, long-lived connections. Session resumption, OCSP stapling, and modern cipher suites are handled by specialists. HTTP/2 multiplexing and HTTP/3 over QUIC — which eliminates head-of-line blocking and survives network switches — are typically available at the edge long before an origin team would deploy them alone. Compression with Brotli or gzip, image resizing and format conversion, and minification can also happen at the edge, shrinking what crosses the last mile to the user's phone.
+
+## Security at the edge: absorbing attacks
+
+A distributed network is a natural shield. A volumetric denial-of-service attack that would flatten a single origin is spread across hundreds of edge locations, each absorbing a share, while anycast routing dilutes the flood. Web application firewalls at the edge inspect requests for injection attempts, credential stuffing patterns, and abusive bots before they reach your servers. Rate limiting, geo-blocking, and signed URLs for private content are all enforced close to the source of the request. Hiding the origin's real address behind the CDN completes the picture: attackers cannot bypass the shield if they cannot find the door.
+
+## Edge computing: code moves to the data
+
+The newest chapter runs your code, not just your cache, at the edge. Lightweight JavaScript or WebAssembly functions execute in the PoP nearest the user to rewrite requests, personalise responses, run A/B tests, authenticate tokens, or assemble pages from cached fragments. Latency budgets that once forced everything into a central region — a few milliseconds of budget for a redirect or a header decision — become feasible. The trade-offs are real: constrained runtimes, no direct database access, and data that must be replicated to be useful. But for request-shaping logic, edge compute is the logical endpoint of the CDN idea: move everything movable closer to the user.
+
+## Measuring whether it works
+
+Judge a CDN by evidence. Cache hit ratio tells you how much traffic never reaches origin. Time to first byte from real users, broken down by country, shows whether distant audiences actually improved. Origin bandwidth and request counts should fall sharply after onboarding. Watch error rates at the edge separately from origin errors, and test purge behaviour before you need it in an incident. A CDN misconfigured — caching the wrong things, or almost nothing — can add a hop without adding value, and only measurement will tell you.
+
+## Key takeaways
+
+- Distance imposes latency that bandwidth cannot fix; CDNs cheat geography by copying content to edge servers near users.
+- Anycast routing and DNS steering deliver each request to a suitable edge location, chosen by measured performance, load, and health — not just distance.
+- HTTP cache headers are the contract: long lifetimes for hashed static assets, short or revalidated lifetimes for HTML, and never cache private responses in shared caches.
+- Cache keys must be broad enough to hit often and narrow enough never to serve one user's content to another.
+- Origin shielding and request collapsing prevent miss stampedes; purges and stale-while-revalidate keep aggressive caching safe.
+- Edges also terminate TLS, speak HTTP/2 and HTTP/3, compress and transform content, absorb denial-of-service attacks, and increasingly run your code.
+- Measure hit ratio, real-user latency by region, and origin offload — a CDN earns its keep in numbers, not promises.
+
+<ToolLinks tools={[{name:'Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure the connection speed your users actually get'}, {name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'See which addresses a hostname resolves to worldwide'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Check the location and network behind an IP address'}, {name:'Image Compressor',url:'https://meridianparagon.com/image-compressor',note:'Shrink images before they are cached at the edge'}, {name:'SSL Checker',url:'https://meridianparagon.com/ssl-checker',note:'Verify the TLS certificate your edge presents'}]} />

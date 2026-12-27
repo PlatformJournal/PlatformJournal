@@ -1,0 +1,99 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every message you send, page you load, game you play, and call you make is chopped into packets and handed to one of two transport protocols that have run the internet since the early 1980s: TCP or UDP. They sit at the same layer of the network stack, both deliver data between programs identified by port numbers, and they could hardly be more different in philosophy. TCP promises that your data will arrive complete, in order, and uncorrupted, and it works hard — sometimes too hard — to keep that promise. UDP promises almost nothing: it fires packets into the network and wishes them luck. Understanding when each promise is worth its price explains a remarkable amount of how the modern internet behaves, from why video calls stutter instead of pausing to why a slow download can strangle a fast connection.
+
+This article follows data on its journey: how packets are addressed and routed, how TCP builds reliability out of an unreliable network, how UDP trades reliability for speed and simplicity, and how real applications choose between them — including the newer protocols, like QUIC, that try to get the best of both.
+
+## Packets, ports, and the layers below
+
+Data does not travel as a continuous stream across the internet. It is divided into packets, each carrying a chunk of payload wrapped in headers. The IP header carries source and destination addresses, and routers forward each packet hop by hop towards its destination, choosing paths independently — two packets from the same conversation may take different routes and arrive out of order. IP itself is a best-effort service: packets can be lost, duplicated, delayed, or reordered, and IP will not tell you. Reliability, if you want it, is the transport layer's job.
+
+Ports identify which program on a machine should receive the data. An IP address gets a packet to a computer; a port number, from 0 to 65535, gets it to the right process — port 443 for HTTPS, 53 for DNS, and an ephemeral high-numbered port for your browser's side of a connection. The combination of source address, source port, destination address, destination port, and protocol uniquely identifies a flow, and it is what firewalls, NAT routers, and load balancers use to track conversations.
+
+| Property | TCP | UDP |
+| --- | --- | --- |
+| Connection | Connection-oriented, handshake first | Connectionless, just send |
+| Delivery | Guaranteed, retransmits losses | Best effort, losses are silent |
+| Ordering | In-order byte stream | No ordering; datagrams as they arrive |
+| Flow and congestion control | Built in, adaptive | None; application must handle it |
+| Header size | 20 bytes minimum | 8 bytes |
+| Typical uses | Web, email, file transfer, APIs | DNS, voice, video, games, streaming |
+
+## TCP: reliability engineered from acknowledgements
+
+TCP turns IP's unreliable packet service into a reliable, ordered byte stream. Before data flows, the two ends perform a three-way handshake — SYN, SYN-ACK, ACK — agreeing on initial sequence numbers. Every byte of the stream is numbered, and the receiver acknowledges the highest contiguous byte it has received. If an acknowledgement does not arrive within a timeout, or duplicate acknowledgements suggest a loss, the sender retransmits. The receiver buffers out-of-order segments and delivers bytes to the application strictly in order, hiding the network's chaos completely.
+
+Two control systems keep this from collapsing. Flow control protects the receiver: it advertises a window of buffer space, and the sender may not have more unacknowledged data in flight than the window allows. Congestion control protects the network: the sender probes for capacity, increasing its sending rate while acknowledgements flow smoothly and cutting back sharply when loss signals congestion. Algorithms from the classic Reno and CUBIC to Google's BBR, which models bottleneck bandwidth and round-trip time directly, all negotiate the same tension — go fast, but do not drown the shared road.
+
+The costs of these guarantees are real. The handshake adds a round trip before the first byte of data. Retransmission takes at least a round trip to repair a loss, and because delivery is in-order, one lost segment stalls everything behind it even if later data arrived safely — head-of-line blocking. On a lossy or high-latency link, such as a congested Wi-Fi network or a satellite connection, TCP's caution can leave much of the available bandwidth unused, and its insistence on delivering old data before new data is exactly wrong for live media.
+
+You can watch TCP's machinery from the command line. The flags in a packet capture tell the story: S for SYN, the dot for ACK, P for pushed data, F for FIN, R for reset.
+
+```bash
+# See live TCP connections and their states
+ss -tan state established
+
+# Capture the handshake and data flow for one host
+sudo tcpdump -i any host example.com and tcp port 443
+
+# Ask a server which ports answer (TCP connect scan)
+nc -vz example.com 80 443
+```
+
+<Callout title="TCP is a stream, not messages">
+TCP delivers an ordered stream of bytes with no message boundaries. If your application sends two 100-byte messages, the receiver might read 200 bytes at once or 50 bytes four times. Protocols built on TCP — HTTP, SMTP, databases — must frame their own messages with lengths or delimiters. UDP, by contrast, preserves datagram boundaries: one send, one receive, whole or not at all.
+</Callout>
+
+## UDP: the thinnest possible wrapper
+
+UDP adds just four fields to IP: source port, destination port, length, and a checksum. There is no handshake, no acknowledgement, no retransmission, no ordering, and no congestion control. A program hands a datagram to the operating system and it is on the wire immediately; if it is lost, nobody is informed. The header is 8 bytes against TCP's 20 or more, and the per-packet processing cost is minimal.
+
+This sounds like a bad deal until you ask what the alternative costs. For a DNS query — one small question, one small answer — a TCP handshake would triple the packets and add a round trip of latency; with UDP, the client sends the query and simply retries if no answer arrives. For voice and video, a packet that arrives late is worthless: retransmitting a syllable from half a second ago helps nobody, so the application prefers to drop it, conceal the gap, and keep the conversation in the present. For online games, state updates stream many times per second and each update supersedes the last, so reliability would only deliver stale positions.
+
+UDP also supports multicast and broadcast, delivering one packet to many receivers — something TCP's one-to-one connections cannot do — which matters for service discovery, live distribution, and local-network protocols. And because UDP imposes no congestion control, applications that use it at scale bear a responsibility: an unresponsive UDP flow can crowd out well-behaved TCP traffic, so responsible designs add their own pacing and backoff.
+
+## Choosing in practice: latency, loss, and what stale means
+
+The choice reduces to a few questions. Must every byte arrive, in order, however long it takes? Then TCP: web pages, file transfers, email, database queries, and APIs all fail confusingly if data silently vanishes. Is fresh data worth more than complete data? Then UDP: calls, live streams, games, telemetry. Is the exchange a single small request and response? UDP avoids handshake overhead, as DNS, NTP, and DHCP all exploit. Need one-to-many delivery? Only UDP offers it.
+
+Real systems often blend the models. WebRTC, which powers browser video calls, runs media over UDP with its own jitter buffers, loss concealment, and congestion control, while using TCP-like reliability for the data channels where it matters. Streaming services mostly deliver video over TCP-based HTTPS today — not because TCP is ideal for video, but because it traverses firewalls and CDNs effortlessly, and adaptive bitrate players buffer enough to absorb its stalls.
+
+<Callout title="Firewalls shaped the modern internet" tone="orange">
+Middleboxes — NATs, firewalls, corporate proxies — pass TCP on port 443 almost universally and treat other traffic with suspicion. That is a large part of why so much runs over HTTPS, and why new protocols work hard to look like ordinary web traffic. Protocol design on today's internet is as much about surviving the path as about elegance at the endpoints.
+</Callout>
+
+## QUIC: rebuilding TCP's virtues on UDP
+
+The most important recent development is QUIC, the transport beneath HTTP/3, which runs over UDP precisely to escape TCP's constraints while rebuilding its virtues in user space. QUIC provides reliable, ordered delivery per stream, but streams are independent: a lost packet stalls only its own stream, not every request sharing the connection, eliminating TCP's head-of-line blocking across requests. Its handshake merges transport and TLS setup, so a connection can often send data after a single round trip, and returning clients can resume with zero round trips. Connections are identified by IDs rather than address tuples, so they survive switching from Wi-Fi to mobile data without breaking.
+
+Because QUIC lives in the application rather than the operating system kernel, it can evolve at software speed — the ossification that froze TCP's wire format does not apply. The lesson generalises: UDP is increasingly treated as a substrate, a way to ship datagrams, on top of which applications build exactly the reliability, ordering, and congestion behaviour they need and no more.
+
+## Diagnosing the journey
+
+When data travels badly, the symptoms point at the layer. High latency with no loss suggests distance or queuing — check round-trip times and where they jump along the path. Loss with retransmissions points to congestion or a faulty link. A connection that establishes but stalls hints at window or MTU problems; one that never establishes suggests filtering. For UDP services, silence is ambiguous by design: the packet may have been lost, filtered, or ignored, and only application-level retries and timeouts can tell.
+
+```bash
+# Round-trip time and loss to a host
+ping -c 20 example.com
+
+# Where latency appears along the path
+traceroute example.com
+
+# UDP reachability check for DNS
+dig @8.8.8.8 example.com +time=2 +tries=1
+```
+
+Knowing which protocol an application uses tells you which failures are even possible. A frozen download that eventually completes is TCP being TCP. A call that glitches and recovers instantly is UDP doing its job. Neither is broken; each is honouring a different contract.
+
+## Key takeaways
+
+- IP is best-effort: packets can be lost, duplicated, or reordered, and the transport layer decides whether to fix that.
+- TCP provides a reliable, ordered byte stream using sequence numbers, acknowledgements, retransmission, flow control, and congestion control — at the cost of handshake latency and head-of-line blocking.
+- UDP adds only ports and a checksum: no handshake, no guarantees, minimal overhead, and support for broadcast and multicast.
+- Choose TCP when completeness matters, UDP when freshness matters more than completeness, as in calls, games, live media, and small request-response exchanges like DNS.
+- Applications increasingly build their own reliability over UDP; QUIC and HTTP/3 deliver per-stream reliability, faster handshakes, and connection migration this way.
+- Firewalls and NATs favour TCP port 443, which shapes protocol design as much as any technical merit.
+- Diagnose by contract: stalls and retransmissions are TCP repairing loss, while instant glitches and recovery are UDP dropping what is already stale.
+
+<ToolLinks tools={[{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Test whether a host and TCP port respond'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'See location and network details for an IP address'}, {name:'Subnet Calculator',url:'https://meridianparagon.com/subnet-calculator',note:'Work out network ranges, hosts and CIDR notation'}, {name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'Query the UDP-based DNS records for any domain'}, {name:'Internet Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure the bandwidth and latency your packets experience'}]} />

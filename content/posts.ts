@@ -1,3 +1,15 @@
+import HowHttp2Http3 from './posts/how-http2-http3-work.mdx';
+import OAuth2Oidc from './posts/oauth2-openid-connect-explained.mdx';
+import OsScheduling from './posts/how-operating-systems-schedule-processes.mdx';
+import HowCompilersWork from './posts/how-compilers-work-lexing-to-codegen.mdx';
+import DataStructures from './posts/data-structures-hash-tables-trees-graphs.mdx';
+import RecommendationSystems from './posts/how-recommendation-systems-work.mdx';
+import DbTransactions from './posts/database-transactions-acid-isolation.mdx';
+import HowCdnsWork from './posts/how-cdns-deliver-content-worldwide.mdx';
+import PublicKeyCrypto from './posts/public-key-cryptography-rsa-elliptic-curves.mdx';
+import SearchEnginesIndex from './posts/how-search-engines-index-the-web.mdx';
+import NeuralNetworksBackprop from './posts/neural-networks-backpropagation-explained.mdx';
+import TcpVsUdp from './posts/tcp-vs-udp-how-data-travels.mdx';
 import HowLLMsWork from './posts/how-large-language-models-work.mdx';
 import TransformersAttention from './posts/transformers-and-attention-explained.mdx';
 import VectorDatabasesRag from './posts/vector-databases-and-rag.mdx';
@@ -40,6 +52,90 @@ export type Post = {
 // with a local cover image in public/images/ and five verified tool links at
 // the end of the MDX (see components/ToolLinks.tsx).
 export const posts: Post[] = [
+  {
+    slug: 'how-http2-http3-work', tags: ['HTTP/2', 'HTTP/3', 'QUIC', 'Web Performance'],
+    title: 'How HTTP/2 and HTTP/3 Changed the Web',
+    description: 'Multiplexing, HPACK, QUIC and the end of head-of-line blocking: how HTTP/2 and HTTP/3 rebuilt the web transport layer for speed and resilience.',
+    category: 'Web Development', date: '2026-12-28', readTime: 11, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-http2-http3-work.jpg', popular: 94, Content: HowHttp2Http3,
+  },
+  {
+    slug: 'oauth2-openid-connect-explained', tags: ['OAuth', 'OIDC', 'Authentication', 'Security'],
+    title: 'OAuth 2.0 and OpenID Connect, Explained',
+    description: 'Delegated authorization without sharing passwords: flows, tokens, PKCE, and how OpenID Connect adds identity on top of OAuth 2.0.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 11, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/oauth2-openid-connect-explained.jpg', popular: 92, Content: OAuth2Oidc,
+  },
+  {
+    slug: 'how-operating-systems-schedule-processes', tags: ['Operating Systems', 'Scheduling', 'Linux', 'Processes'],
+    title: 'How Operating Systems Schedule Processes',
+    description: 'Time slices, priorities, CFS and EEVDF: how the kernel decides which process runs next on each core, and why it matters for latency.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 10, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-operating-systems-schedule-processes.jpg', popular: 84, Content: OsScheduling,
+  },
+  {
+    slug: 'how-compilers-work-lexing-to-codegen', tags: ['Compilers', 'Programming Languages', 'Parsing', 'Code Generation'],
+    title: 'How Compilers Work: From Source Code to Machine Code',
+    description: 'Lexing, parsing, semantic analysis, optimization and code generation: the full journey your code takes before the CPU ever sees it.',
+    category: 'Programming', date: '2026-12-28', readTime: 11, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/how-compilers-work-lexing-to-codegen.jpg', popular: 90, Content: HowCompilersWork,
+  },
+  {
+    slug: 'data-structures-hash-tables-trees-graphs', tags: ['Data Structures', 'Algorithms', 'Hash Tables', 'Graphs'],
+    title: 'Hash Tables, Trees and Graphs: Choosing the Right Data Structure',
+    description: 'Trade-offs, not trivia: when hash tables, balanced trees, heaps and graphs each win, and what they cost in memory and complexity.',
+    category: 'Programming', date: '2026-12-28', readTime: 11, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/data-structures-hash-tables-trees-graphs.jpg', popular: 89, Content: DataStructures,
+  },
+  {
+    slug: 'how-recommendation-systems-work', tags: ['AI', 'Recommendations', 'Machine Learning', 'Ranking'],
+    title: 'How Recommendation Systems Actually Work',
+    description: 'Collaborative filtering, embeddings, candidate generation and ranking: the machinery behind every feed, storefront and playlist.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 11, author: 'Alex Morgan',
+    authorInitials: 'AM', image: '/images/how-recommendation-systems-work.jpg', popular: 95, Content: RecommendationSystems,
+  },
+  {
+    slug: 'database-transactions-acid-isolation', tags: ['Databases', 'Transactions', 'ACID', 'SQL'],
+    title: 'Database Transactions: ACID and Isolation Levels Explained',
+    description: 'Atomicity to serializability: what isolation levels really prevent, how MVCC works, and why your transaction still deadlocks.',
+    category: 'Data & Databases', date: '2026-12-28', readTime: 11, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/database-transactions-acid-isolation.jpg', popular: 88, Content: DbTransactions,
+  },
+  {
+    slug: 'how-cdns-deliver-content-worldwide', tags: ['CDN', 'Networking', 'Web Performance', 'Edge'],
+    title: 'How CDNs Deliver Content Around the World in Milliseconds',
+    description: 'Edge caches, anycast routing and cache invalidation: how content delivery networks put your site next door to every visitor.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 10, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-cdns-deliver-content-worldwide.jpg', popular: 87, Content: HowCdnsWork,
+  },
+  {
+    slug: 'public-key-cryptography-rsa-elliptic-curves', tags: ['Cryptography', 'RSA', 'Elliptic Curves', 'Security'],
+    title: 'Public-Key Cryptography: RSA and Elliptic Curves Explained',
+    description: 'Trapdoor functions, factoring, discrete logarithms and curve arithmetic: the mathematics that lets strangers agree on secrets in public.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 10, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/public-key-cryptography-rsa-elliptic-curves.jpg', popular: 91, Content: PublicKeyCrypto,
+  },
+  {
+    slug: 'how-search-engines-index-the-web', tags: ['Search Engines', 'SEO', 'Crawling', 'Indexing'],
+    title: 'How Search Engines Index the Web',
+    description: 'Crawlers, inverted indexes and ranking signals: what happens between publishing a page and appearing in search results.',
+    category: 'Web Development', date: '2026-12-28', readTime: 11, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-search-engines-index-the-web.jpg', popular: 93, Content: SearchEnginesIndex,
+  },
+  {
+    slug: 'neural-networks-backpropagation-explained', tags: ['AI', 'Neural Networks', 'Deep Learning', 'Backpropagation'],
+    title: 'Neural Networks and Backpropagation, Explained Visually',
+    description: 'Weights, activations, loss and the chain rule: how gradient descent teaches networks, step by step with worked numbers.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 11, author: 'Alex Morgan',
+    authorInitials: 'AM', image: '/images/neural-networks-backpropagation-explained.jpg', popular: 96, Content: NeuralNetworksBackprop,
+  },
+  {
+    slug: 'tcp-vs-udp-how-data-travels', tags: ['TCP', 'UDP', 'Networking', 'Internet'],
+    title: 'TCP vs UDP: How Data Actually Travels Across the Internet',
+    description: 'Reliability versus speed: handshakes, retransmission, congestion control, and why video calls and games choose differently.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 10, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/tcp-vs-udp-how-data-travels.jpg', popular: 90, Content: TcpVsUdp,
+  },
   {
     slug: 'how-large-language-models-work',
     tags: ['AI', 'LLMs', 'Machine Learning', 'Transformers'],

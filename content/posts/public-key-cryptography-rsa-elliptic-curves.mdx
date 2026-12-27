@@ -1,0 +1,87 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every time your browser shows a padlock, every time a software update verifies itself, and every time a messaging app promises that only you and your friend can read a conversation, public-key cryptography is doing the work. It solves a problem that seemed impossible for most of history: how can two parties who have never met, communicating over a channel an attacker fully controls, agree on secrets and prove their identities? The answer, published in the 1970s by Diffie, Hellman, Rivest, Shamir, and Adleman, rests on mathematical operations that are easy in one direction and infeasible to reverse.
+
+This article explains the core idea, walks through RSA and elliptic-curve cryptography, compares their key sizes and performance, and shows where each is used today — including the hybrid constructions that real protocols actually deploy, and the quantum-computing threat now reshaping the field.
+
+## The key distribution problem
+
+Classical, symmetric cryptography uses one shared secret key to encrypt and decrypt. It is fast and strong — AES is the modern standard — but it begs the question: how do both sides get the key in the first place? Hand it over in person and you cannot scale to billions of strangers. Send it over the network and anyone listening copies it. For centuries, secure communication required a prior secure channel, which is a polite way of saying it barely scaled at all.
+
+Public-key cryptography breaks the deadlock with **key pairs**. Each party generates two mathematically linked keys: a **public key**, shared freely with the world, and a **private key**, kept secret. What the public key encrypts, only the private key can decrypt. What the private key signs, anyone with the public key can verify. The link between the keys is a **trapdoor function**: easy to compute forward, infeasible to invert without the secret, and easy again if you hold the trapdoor information.
+
+Two operations follow. **Encryption** to a recipient uses their public key, so only they can read the result. **Digital signatures** use the signer's private key, so anyone can confirm authorship and detect tampering, while nobody else could have produced the signature. Real systems combine these with symmetric encryption, as we will see, but the key pair is the foundation.
+
+## RSA: security from factoring
+
+RSA, published in 1977, builds its trapdoor from prime numbers. Multiplying two large primes is trivial; factoring their product back into the original primes is, for sufficiently large numbers, beyond practical reach. Key generation chooses two secret primes, `p` and `q`, publishes their product `n` together with a public exponent `e`, and derives the private exponent `d` from the primes. Encryption raises the message to the power `e` modulo `n`; decryption raises the result to `d` modulo `n`, and the mathematics of modular arithmetic guarantees the original message returns.
+
+```python
+# Toy RSA with tiny primes -- illustrative only, never use in production
+p, q = 61, 53
+n = p * q          # 3233, published
+e = 17             # public exponent
+d = 2753           # private exponent, derived from p and q
+
+message = 65
+ciphertext = pow(message, e, n)   # encrypt with the public key
+recovered = pow(ciphertext, d, n) # decrypt with the private key
+assert recovered == message
+```
+
+Real RSA keys use primes hundreds of digits long, giving moduli of 2048, 3072, or 4096 bits. The security rests on factoring remaining hard: the largest RSA modulus publicly factored is 829 bits, a months-long effort by a research team, and each additional bit roughly multiplies the difficulty. But note the asymmetry of progress — factoring algorithms and hardware improve steadily, so key sizes that were safe in 2000 are not safe now, and standards bodies publish migration schedules accordingly.
+
+Two practical warnings define RSA usage. First, raw textbook RSA is deterministic and malleable, so real encryption wraps messages in randomised padding schemes such as OAEP, and signatures use PSS padding; unpadded RSA has been broken in practice many times. Second, RSA can only encrypt data smaller than the key, and it is slow. Nobody encrypts a video with RSA. Instead, protocols generate a random symmetric session key, encrypt the bulk data with AES, and encrypt only the session key with RSA. This **hybrid encryption** pattern appears everywhere, from TLS to encrypted email.
+
+## Elliptic curves: more security per bit
+
+Elliptic-curve cryptography (ECC), proposed independently by Koblitz and Miller in 1985, builds its trapdoor from a different hard problem. An elliptic curve is defined by an equation of the form `y² = x³ + ax + b` over a finite field, and its points can be "added" together with a geometric rule: draw a line through two points, find where it meets the curve again, and reflect. Adding a point to itself repeatedly — scalar multiplication — is easy to compute forward: given a starting point `G` and a secret number `k`, computing `kG` takes milliseconds even for huge `k`. Reversing it, recovering `k` from `G` and `kG`, is the elliptic-curve discrete logarithm problem, and no efficient classical algorithm is known.
+
+That hardness buys dramatically smaller keys. A 256-bit elliptic-curve key offers security comparable to a 3072-bit RSA key, because the best attacks on each problem scale so differently.
+
+| Security level | RSA key size | Elliptic-curve key size |
+| --- | --- | --- |
+| 80-bit (legacy) | 1024 bits | 160 bits |
+| 112-bit | 2048 bits | 224 bits |
+| 128-bit | 3072 bits | 256 bits |
+| 192-bit | 7680 bits | 384 bits |
+| 256-bit | 15360 bits | 512 bits |
+
+Smaller keys mean smaller certificates, faster handshakes, less bandwidth, and less energy — decisive advantages on phones, smart cards, and embedded devices. The widely used curves include NIST P-256, standardised by the US government and supported everywhere, and Curve25519, designed by Daniel Bernstein for speed and resistance to implementation mistakes, whose signature variant Ed25519 is now a favourite for SSH keys, software signing, and messaging protocols.
+
+Elliptic curves also enable elegant key agreement. In **ECDH**, each party combines their private key with the other's public key and both arrive at the same shared secret, without ever transmitting it. An eavesdropper sees both public keys and still cannot compute the secret. This is how TLS 1.3 establishes session keys, with **ephemeral** key pairs generated per connection so that stealing a server's long-term key later does not decrypt recorded traffic — the property called forward secrecy.
+
+<Callout title="Why ephemeral keys matter">
+If a server decrypts session keys with one long-term RSA key, anyone who records encrypted traffic today and steals that key next year can read everything. Ephemeral Diffie-Hellman — including its elliptic-curve form — generates fresh key pairs per session and discards them, so later compromise reveals nothing about past sessions. TLS 1.3 made this mandatory; RSA key transport was removed entirely.
+</Callout>
+
+## Signatures, certificates, and trust
+
+Encryption answers "who can read this?" but not "who am I talking to?" Anyone can generate a key pair and claim to be your bank. **Certificates** bind a public key to an identity: a certificate authority checks that the applicant controls a domain, then signs a statement linking the domain name to the public key. Browsers ship with a list of trusted authorities and verify the chain of signatures on every connection. This public-key infrastructure is imperfect — authorities have been compromised and mis-issued certificates before — but certificate transparency logs, which publicly record every issued certificate, have made silent mis-issuance much harder to hide.
+
+Digital signatures, meanwhile, underpin software updates, code signing, document approval, and the authentication inside SSH and many APIs. A signature typically covers a hash of the data rather than the data itself: hash the file with SHA-256, sign the digest, and verification rehashes and checks. Changing a single bit of the file changes the digest completely, so tampering is detected. Hash functions are the third leg of the stool alongside encryption and signatures — one-way, collision-resistant, and fast.
+
+<Callout title="Public keys are public; private keys are everything" tone="orange">
+The entire system's security collapses to protecting private keys. Generate them with a proper random source, store them in hardware security modules or platform keystores where possible, restrict file permissions, and plan rotation and revocation before an incident forces the issue. A leaked private key does not weaken the mathematics; it bypasses it.
+</Callout>
+
+## Choosing between RSA and elliptic curves
+
+For new systems, elliptic curves are usually the right default: smaller keys, faster operations, and modern protocol support. Ed25519 for signatures and X25519 for key agreement are excellent, well-reviewed choices with good library support. RSA remains necessary for compatibility — older clients, some smart cards, and long-lived signatures that must verify decades from now — and a 3072-bit or larger key with OAEP or PSS padding is still respectable. What you should not do is invent your own construction, use textbook RSA without padding, pick obscure curves, or implement the arithmetic yourself. Use a maintained library, its highest-level API, and its defaults; cryptography fails at the implementation layer far more often than at the mathematics layer, through timing leaks, bad randomness, and nonce reuse that have each destroyed real systems.
+
+## The quantum horizon
+
+A sufficiently large quantum computer running Shor's algorithm would factor RSA moduli and solve elliptic-curve discrete logarithms efficiently, breaking both families. Such machines do not exist today, but the threat is already operational for data that must stay secret for decades: an adversary can record encrypted traffic now and decrypt it later, the "harvest now, decrypt later" strategy. In response, NIST standardised post-quantum algorithms in 2024, led by ML-KEM for key establishment, based on lattice problems believed hard for quantum computers. Browsers and large platforms have begun deploying hybrid handshakes that combine X25519 with ML-KEM, so security holds if either component survives. The transition will take years, and crypto-agility — the ability to swap algorithms without redesigning your system — is the practical lesson for engineers today.
+
+## Key takeaways
+
+- Public-key cryptography solves key distribution with key pairs: encrypt to a public key, decrypt with the private key; sign with the private key, verify with the public key.
+- RSA's trapdoor is integer factoring; it needs 2048-bit keys at minimum, randomised padding such as OAEP and PSS, and hybrid encryption for real data.
+- Elliptic curves rest on the discrete logarithm problem and deliver equivalent security with far smaller keys — 256 bits matching roughly 3072-bit RSA.
+- ECDH key agreement with ephemeral keys provides forward secrecy and is how TLS 1.3 establishes session keys.
+- Certificates bind keys to identities, signatures over hashes prove authorship and integrity, and private-key protection is where security is won or lost.
+- Prefer modern curves such as Ed25519 and X25519 for new systems, keep RSA for compatibility, and never roll your own cryptography.
+- Quantum computers threaten both families; post-quantum standards such as ML-KEM are being deployed in hybrid handshakes, so design for algorithm agility.
+
+<ToolLinks tools={[{name:'SHA Hash Generator',url:'https://meridianparagon.com/sha-hash-generator',note:'Compute SHA digests of text to see hashing in action'}, {name:'HMAC Generator',url:'https://meridianparagon.com/hmac-generator',note:'Create keyed message authentication codes'}, {name:'Password Generator',url:'https://meridianparagon.com/password-generator',note:'Generate strong random passwords and passphrases'}, {name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode keys and signatures for transport as text'}, {name:'SSL Checker',url:'https://meridianparagon.com/ssl-checker',note:'Inspect the certificate and key a site presents'}]} />

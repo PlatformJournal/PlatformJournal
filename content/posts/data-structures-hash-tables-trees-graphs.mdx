@@ -1,0 +1,93 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every program is, at heart, data plus operations on that data — and the choice of how the data is organised quietly determines whether those operations take microseconds or minutes. A lookup that is instant in a hash table can crawl in a list. A question that a tree answers by walking one path can force a hash table to scan everything it holds. And some problems — routes, dependencies, social connections — are not really about items at all, but about relationships between items, which is where graphs take over.
+
+Hash tables, trees, and graphs are the three structures working programmers reach for most, and they are not interchangeable versions of "a container". Each encodes a different assumption about what you will ask of your data. This article explains how each one works internally, what it costs, where it breaks down, and how to choose between them with intent rather than habit.
+
+## Start with the questions, not the container
+
+The most common data-structure mistake is choosing by familiarity: everything goes in a list, or everything goes in a dictionary, because that is what the last program did. A better starting point is to list the operations your program actually performs and how often. Do you look items up by an exact key? Do you need them in sorted order, or need the nearest value to a target? Do you traverse relationships — friends of friends, prerequisites of a task, shortest path between cities? Do you insert and delete constantly, or build once and read forever?
+
+Those answers map almost mechanically onto structures. Exact-key lookup points to hash tables. Order, ranges, and nearest-neighbour questions point to trees. Relationships and paths point to graphs. The rest of this article is really an elaboration of that sentence — but the details matter, because each structure has failure modes that only appear at scale or under adversarial input.
+
+| Need | Best fit | Why |
+| --- | --- | --- |
+| Look up by exact key | Hash table | Average constant-time access |
+| Sorted order, ranges, nearest value | Balanced tree | Order is maintained as you insert |
+| Relationships, paths, dependencies | Graph | Edges are first-class |
+| Sequence, index access, iteration | Array / list | Contiguous, cache-friendly |
+| Repeated min or max extraction | Heap (a tree) | Cheapest element always at the root |
+
+## Hash tables: trading order for speed
+
+A hash table stores key–value pairs in an array of buckets. To find a key, it runs the key through a hash function that produces a number, reduces that number to a bucket index, and looks only there. If the hash function spreads keys evenly and the table is not too full, each bucket holds very few entries, so lookup, insertion, and deletion all take average constant time — O(1) — regardless of whether the table holds a hundred entries or a hundred million. That independence from size is the hash table's superpower, and it is why dictionaries, maps, caches, database indexes of the equality kind, and symbol tables in compilers are all built on it.
+
+Two problems must be managed. The first is collisions: different keys hashing to the same bucket. The classic solutions are chaining, where each bucket holds a small list of entries, and open addressing, where a colliding entry probes for the next free slot in the array itself. Open addressing is cache-friendly and used by many high-performance implementations; chaining is simpler and degrades more gracefully. The second problem is load factor — the ratio of entries to buckets. As a table fills, collisions multiply and performance decays, so implementations grow the array and rehash every entry when load crosses a threshold, typically around 0.7. Resizing is occasionally expensive but amortises to constant time per insertion.
+
+```python
+# The essence of a hash table lookup
+def get(table, key):
+    bucket = table[hash(key) % len(table)]
+    for stored_key, value in bucket:
+        if stored_key == key:
+            return value
+    raise KeyError(key)
+```
+
+The hash function itself deserves respect. A poor function clusters keys, turning O(1) into O(n) in practice. Worse, a predictable function is a security hole: an attacker who can craft many keys that collide can force a server into quadratic behaviour with a small request — the hash-flooding attack that hit major web frameworks in 2011. The standard defence is randomised hashing, seeding the function per process so collisions cannot be precomputed. Modern languages do this by default, which is why hash iteration order changes between runs and why you should never depend on it.
+
+What hash tables cannot do is anything involving order. There is no "next key", no "all keys between A and M", no "smallest key greater than X" — the hashing that makes lookup fast deliberately destroys ordering information. If your questions involve order, you need a different structure, or a second structure alongside the table.
+
+<Callout title="Average case is a promise with conditions">
+Hash table O(1) is an average under assumptions: a good hash function, a bounded load factor, and keys that are not adversarially chosen. Worst-case lookup is O(n). Engineering with hash tables means keeping those assumptions true — resizing on time, using quality hash functions, and randomising where input is untrusted.
+</Callout>
+
+## Trees: keeping data ordered and searchable
+
+A tree organises data hierarchically: a root node, children below it, leaves at the bottom. The workhorse variant is the binary search tree, where each node's left subtree holds smaller keys and its right subtree holds larger ones. Searching then becomes a guided walk — compare, go left or right, repeat — discarding half the remaining data at each step when the tree is balanced, for O(log n) operations. Unlike a hash table, a search tree keeps keys in order, so in-order traversal yields sorted output, range queries visit only the relevant slice, and "nearest key to a target" is a natural walk rather than a full scan.
+
+The catch is balance. Insert already-sorted data into a naive binary search tree and it degenerates into a linked list: every node has one child, and O(log n) becomes O(n). Balanced tree variants exist precisely to prevent this. Red-black trees and AVL trees rotate subtrees after insertions and deletions to keep height logarithmic, at the cost of implementation complexity that libraries happily absorb for you — Java's TreeMap, C++'s std::map, and the Linux kernel's scheduler all rest on red-black trees. B-trees take a different angle for storage: each node holds many keys, matching disk page sizes, so a tree over billions of records is only a few levels deep. That is why database indexes are overwhelmingly B-trees: few disk reads per lookup, plus ordered scans for range queries.
+
+Trees also appear in forms that are not about search at all. A heap is a tree that guarantees only that the smallest (or largest) element sits at the root, giving O(log n) insertion and O(1) access to the extreme — the backbone of priority queues and schedulers. Tries store strings character by character, making prefix queries and autocomplete fast. Syntax trees, file systems, and organisation charts are trees because the data itself is hierarchical. The unifying idea is that tree shape encodes structure — order, priority, prefix, or containment — and operations exploit that shape.
+
+## Graphs: when relationships are the data
+
+Some data is fundamentally about connections. Road networks, package dependencies, web links, social relationships, and build tasks are graphs: nodes (vertices) joined by edges, which may be directed or undirected, weighted or unweighted. Neither hash tables nor trees can represent "A depends on B and C, and C depends on D" without contortions, because the interesting questions are about paths: Is there a route? What is the cheapest route? In what order can these tasks run? Which nodes are most central?
+
+Representation comes first. An adjacency list stores, for each node, the list of its neighbours — compact for sparse graphs, which most real graphs are. An adjacency matrix stores a full grid of connections, wasteful in memory but able to answer "are these two nodes directly connected?" in constant time. Choosing between them is a density question: social networks have billions of possible edges and comparatively few actual ones, so adjacency lists win; small dense problems may prefer the matrix.
+
+On top of representation sit the classic algorithms. Breadth-first search explores level by level and finds shortest paths in unweighted graphs. Depth-first search dives deep and underpins cycle detection and topological sorting — the algorithm that orders build tasks and course prerequisites so dependencies come first. Dijkstra's algorithm extends breadth-first search to weighted edges with a priority queue (a heap, note the tree reappearing), and is the ancestor of every routing and maps system. PageRank, community detection, and the embedding methods behind modern recommendation systems all treat the graph as the object of study rather than a container to search.
+
+Graphs also impose honesty about scale. Many graph questions are computationally hard in the worst case, and even polynomial algorithms can be expensive when nodes number in the millions. Production graph systems lean on indexing, caching, precomputation, and approximation — accepting near-best answers in exchange for answers at all.
+
+## Choosing in practice: three scenarios
+
+Consider a session store for a web service: look up a session by its ID, insert on login, delete on logout, expire old entries. Every operation is exact-key, order is irrelevant, and speed at scale is everything. That is a hash table, and indeed tools like Redis are essentially hash tables with networking and persistence around them.
+
+Consider a leaderboard that must show the top ten players, answer "who is ranked just above me?", and update scores constantly. A hash table finds a player's score instantly but cannot rank anyone. A balanced tree keyed by score maintains order under updates and answers neighbours and top-k directly — or, in practice, a sorted set structure that combines both, which is exactly what Redis sorted sets and database indexes do: a hash table for lookup plus a tree for order, kept in sync.
+
+Consider a course catalogue with prerequisites, where students ask what they can take next and the system must detect circular requirements. That is a directed graph: topological order gives a valid study plan, and a cycle means the catalogue is broken. Modelling this with tables and lists is possible, but every query becomes manual graph traversal written badly; naming the structure correctly gets you the algorithms for free.
+
+<Callout title="Structures compose" tone="orange">
+Real systems rarely pick exactly one structure. A database index is a B-tree whose leaves point into heap files. An LRU cache is a hash table plus a doubly linked list. A graph library stores nodes in a hash table and adjacency in lists. The skill is not picking a winner; it is combining structures so each operation you care about is served by the component that does it best.
+</Callout>
+
+## Costs beyond big-O
+
+Asymptotic complexity is necessary but not sufficient. Constant factors and memory behaviour often decide real performance. Arrays and open-addressing hash tables keep data contiguous, so the CPU cache — which loads memory in chunks — works for you. Pointer-heavy trees and linked structures scatter nodes across memory, and each hop can cost a cache miss that dwarfs the arithmetic. This is why B-trees use wide nodes, why some "slower" array scans beat tree lookups for small n, and why serious performance work involves measuring with realistic data rather than trusting complexity tables alone.
+
+Memory overhead differs too. Hash tables waste space on empty buckets to keep collisions low. Balanced trees spend pointers and balance metadata per node. Graphs with adjacency lists pay per edge. At small scale none of this matters; at the scale of a cache holding hundreds of millions of entries, overhead per entry is a first-order design constraint, and compact representations win.
+
+Finally, consider mutation patterns and concurrency. A structure built once and read by many threads wants different trade-offs from one updated constantly. Read-heavy workloads can afford expensive builds and even immutability, which removes locking entirely. Write-heavy workloads need cheap updates and careful thought about contention. The right structure is a function of the whole workload, not just the lookup you optimised for.
+
+## Key takeaways
+
+- Choose data structures from your operations: exact-key lookup points to hash tables, order and ranges to trees, relationships and paths to graphs.
+- Hash tables give average O(1) lookup, insertion, and deletion, provided the hash function is good, load factor is bounded by resizing, and untrusted keys cannot force collisions.
+- Balanced search trees keep keys ordered with O(log n) operations; B-trees adapt the idea to disk and power database indexes, while heaps and tries specialise trees for priority and prefixes.
+- Graphs model connections directly, with adjacency lists for sparse data and algorithms — breadth-first search, topological sort, Dijkstra — that answer path and dependency questions.
+- Real systems compose structures: hash table plus tree for ranked lookup, hash table plus linked list for LRU caches, trees inside graph algorithms.
+- Big-O is the starting point, not the verdict: cache behaviour, memory overhead, and read/write patterns decide performance at scale, so measure with realistic data.
+
+<ToolLinks tools={[{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format and inspect nested JSON data structures'}, {name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert tabular CSV data into JSON records'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate realistic test data at any scale'}, {name:'Line Sorter',url:'https://meridianparagon.com/line-sorter',note:'Sort lines of text to see ordering in action'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Produce random values for testing and sampling'}]} />

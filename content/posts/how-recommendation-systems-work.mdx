@@ -1,0 +1,92 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Open a streaming app and the home screen is already arranged for you: rows of films you have never heard of, ordered as if someone who knows your taste spent the morning curating them. Open a shop and the products below the one you are viewing are uncannily relevant. This is the work of recommendation systems — software that predicts what each individual user will value from a catalogue far too large to browse, and then ranks that catalogue accordingly. They decide much of what the world watches, buys, reads, and listens to, which makes understanding them more than a technical curiosity.
+
+Beneath the apparent magic sits a pipeline of well-understood ideas: collect signals about behaviour, learn patterns from those signals, generate candidates, rank them, and feed the results back into learning. This article follows that pipeline, explains the main families of algorithms — collaborative filtering, content-based methods, and modern deep learning — and examines the problems that make recommendation genuinely hard: cold starts, feedback loops, diversity, and the gap between what users click and what they actually want.
+
+## The problem: too much choice, too little signal
+
+A modern catalogue holds millions of items; a user will interact with a vanishingly small fraction of them. The data describing taste is therefore a vast, mostly empty matrix: rows for users, columns for items, entries where someone watched, bought, rated, or clicked. A streaming service with a hundred million users and fifty thousand titles has a matrix with five trillion cells, of which perhaps one in ten thousand is filled. Recommendation is the art of predicting the empty cells — which unseen items would this user rate highly if they encountered them?
+
+Two kinds of signal fill the matrix. Explicit feedback is deliberate: star ratings, likes, thumbs up or down. It is clean but scarce, because most users never rate anything. Implicit feedback is behavioural: plays, purchases, watch time, skips, dwell time, repeat visits. It is abundant but ambiguous — a song played to the end might be loved or merely unnoticed, and a product viewed five times might be desired or confusing. Modern systems lean heavily on implicit signals because of their volume, while treating them carefully: a skip after three seconds is a strong negative, a completed film is a strong positive, and everything between needs interpretation.
+
+It also matters what the system is optimising. Predicting ratings is not the same as maximising long-term satisfaction, and maximising clicks is not the same as either. Every design decision downstream — what data to collect, what model to train, how to rank — follows from the objective chosen here, and many criticisms of recommendation systems are really criticisms of the objective: engagement measured in minutes, with no term in the equation for regret.
+
+## Collaborative filtering: people like you liked this
+
+The founding idea of recommendation is collaborative filtering: if two users agreed in the past, they will probably agree in the future. In its earliest form, the system computed similarity between users from their overlapping ratings and predicted your rating for a film as a weighted average of similar users' ratings. Item-based variants flip the perspective — films are similar if the same people liked both — and tend to be more stable, because item relationships change more slowly than user tastes.
+
+The breakthrough that reshaped the field came during the Netflix Prize of 2006–2009, when matrix factorisation methods dominated. The idea is elegant: instead of comparing users directly, learn a small set of latent factors for each user and each item — hidden dimensions that might correspond to genre affinity, era, mood, or nothing nameable at all. Each user becomes a vector of preferences over these factors; each item becomes a vector of how much it exhibits them; the predicted rating is the dot product. Training adjusts all the vectors so predictions match observed ratings, typically by gradient descent with regularisation to avoid overfitting the sparse data.
+
+```python
+# Matrix factorisation in miniature:
+# predicted rating = dot(user_factors, item_factors) + biases
+def predict(user_vec, item_vec, user_bias, item_bias, global_mean):
+    return global_mean + user_bias + item_bias + sum(
+        u * i for u, i in zip(user_vec, item_vec)
+    )
+```
+
+Latent factors are powerful precisely because nobody has to define them. The model discovers that some viewers love slow, atmospheric science fiction and others want relentless pacing, without anyone labelling those axes. The weakness is symmetric: the model knows nothing about items beyond how users treated them. A brand-new film with no ratings has no factors, and a brand-new user has no vector. That is the cold-start problem, and it is where the second family of methods earns its place.
+
+## Content-based filtering: more like this
+
+Content-based recommendation ignores other users and looks at the items themselves: genres, actors, authors, topics, price bands, textual descriptions, audio features, image embeddings. If you loved three heist films directed by the same person, the system recommends a fourth because its features resemble theirs. Your profile is essentially a weighted summary of the features of things you liked, and candidate items are scored by similarity to that profile.
+
+This approach handles new items gracefully — a film released today has features even if it has no audience yet — and its recommendations are easy to explain: because you watched X. Its limits are equally clear. It struggles to surprise: a profile built from your history recommends more of the same, narrowing taste over time in a phenomenon called the filter bubble or overspecialisation. It also depends on feature quality; if the metadata does not capture what actually makes items appealing — the chemistry of a cast, the feel of a song — similarity in feature space will not match similarity in experience.
+
+In practice, production systems are hybrids. Collaborative signals capture taste that metadata misses; content signals cover cold items and add explainability; context signals — time of day, device, location, what you just watched — adjust both. The interesting engineering is in how these are combined, which brings us to the shape of a real system.
+
+| Approach | Signal used | Strength | Weakness |
+| --- | --- | --- | --- |
+| User-based collaborative | Similar users' ratings | Intuitive, captures taste | Expensive at scale, sparse overlap |
+| Matrix factorisation | Latent user/item vectors | Accurate, compact, fast scoring | Cold start, less interpretable |
+| Content-based | Item features vs user profile | Works for new items, explainable | Overspecialisation, feature quality |
+| Deep learning | Sequences, text, images, context | Models complex patterns end to end | Data-hungry, costly, opaque |
+
+## How production systems are actually built
+
+No large service scores its entire catalogue with one heavy model per request; the latency and cost would be absurd. Instead, recommendation runs as a funnel with stages of increasing sophistication and decreasing volume.
+
+Candidate generation comes first. Several cheap retrievers each propose a few hundred plausible items from different angles: nearest neighbours of items you liked, items popular with similar users, trending items in your region, new releases matching your genres. These retrievers often work over embeddings — vector representations of users and items learned so that relevant pairs sit close together — with approximate nearest-neighbour indexes that search millions of vectors in milliseconds.
+
+Ranking follows. The few hundred candidates are scored by a much richer model that can afford to consider dozens or hundreds of features: your history with this creator, recency, price, predicted watch time, probability of a click, probability of a purchase, and interactions among them. This is where deep learning dominates today — neural networks over embeddings of users, items, and context, trained on billions of examples. Sequence models add order: what you watched last matters more than what you watched last year, and the pattern of a session carries intent that a static profile misses.
+
+Then come re-ranking and business rules, the unglamorous layer users actually see. Diversity constraints prevent a row of ten nearly identical items. Freshness boosts surface new content before it has behavioural data. Safety and policy filters remove what must not be shown. Duplicates and already-consumed items are suppressed. The final list is a compromise between predicted relevance and everything else the product cares about — and that compromise is a product decision wearing technical clothes.
+
+<Callout title="Retrieval, then ranking">
+The two-stage funnel is the defining architecture of large-scale recommendation. Retrieval optimises for recall — do not miss anything good — using cheap models over the whole catalogue. Ranking optimises for precision — order the survivors well — using expensive models over a few hundred candidates. Most scaling problems are solved by moving work between these stages, not by making one model do everything.
+</Callout>
+
+## Learning from behaviour: the feedback loop
+
+A recommendation system is not trained once; it lives inside a loop. It shows items, observes reactions, retrains on those reactions, and shows new items. This loop is what makes systems feel alive and personal — and it creates subtle pathologies. The data the model learns from is biased by what the model chose to show: items never recommended never gather the signals that would prove they deserved recommendation. Popular items get shown more, gather more data, and get recommended more still, in a rich-get-richer dynamic that can bury excellent niche content.
+
+Countermeasures exist, and they all involve deliberate exploration. Epsilon-greedy strategies occasionally show random or uncertain items to learn about them. Bandit algorithms formalise the explore–exploit trade-off, balancing the value of showing the known best against the information gained from trying something uncertain. Position-bias correction accounts for the fact that items at the top get clicked partly because they are at the top. Without such measures, a system slowly converges to a narrow, self-confirming view of its users.
+
+Evaluation is equally tricky. Offline metrics — predicting held-out ratings, measuring ranking quality on historical data — are necessary for development but systematically flattering, because historical data reflects the old system's choices. The honest test is online: A/B experiments comparing variants on real users, measuring not just clicks but retention, completion, and long-term satisfaction. A change that lifts clicks this week while eroding trust over months is a failure that only long-running experiments catch.
+
+## Cold start, diversity, and what users actually want
+
+Every user and item begins as a stranger. For new users, systems fall back on popularity, ask a few onboarding questions, or infer taste from context and early clicks, updating rapidly as signals arrive. For new items, content features and controlled exploration give them a chance to gather an audience. Cold start is never fully solved; it is managed, and how well a system manages it decides whether new creators and new users ever get traction.
+
+Diversity is the other permanent tension. Pure relevance ranking fills the screen with near-duplicates of your strongest interest. Users, however, value variety, discovery, and serendipity — the recommendation they did not know they wanted. Systems therefore optimise lists, not just items: maximal marginal relevance and similar methods penalise redundancy so each slot adds something new. Serendipity is harder to engineer, but a system that never surprises is one users eventually stop exploring.
+
+Finally, there is the question of objectives. A system optimised for watch time learns that outrage and cliffhangers hold attention. A system optimised for purchases learns to push expensive items. Aligning the metric with genuine user value — satisfaction surveys, long-term retention, explicit "show me less of this" controls, transparency about why something was recommended — is partly technical and partly a choice about what the product is for. The algorithms in this article are neutral machinery; the objective function is where values enter.
+
+<Callout title="Why am I seeing this?" tone="orange">
+Explanations are not just politeness. A short reason — because you watched a similar film, popular with listeners like you — helps users correct the system when it is wrong, and correction controls such as hide, dislike, or reset history turn passive subjects of recommendation into participants. Systems that accept feedback explicitly learn faster and frustrate less.
+</Callout>
+
+## Key takeaways
+
+- Recommendation predicts unobserved entries in a vast, sparse user–item matrix, using explicit ratings and, far more abundantly, implicit behavioural signals.
+- Collaborative filtering learns from patterns across users; matrix factorisation compresses taste into latent factor vectors whose dot product predicts ratings, but it cannot handle brand-new users or items.
+- Content-based methods score items by feature similarity to your profile, covering cold items and explaining themselves easily, at the risk of overspecialisation.
+- Production systems are funnels: cheap candidate generation over embeddings retrieves hundreds of items, an expensive ranking model orders them, and re-ranking enforces diversity, freshness, and policy.
+- The training data is shaped by the system's own past choices, so exploration, bandit methods, and bias correction are essential to avoid self-confirming feedback loops.
+- Offline metrics flatter; honest evaluation needs online experiments measuring long-term satisfaction, not just immediate clicks.
+- The objective function encodes values: optimising for engagement, purchases, or genuine satisfaction produces visibly different systems from the same machinery.
+
+<ToolLinks tools={[{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert rating and interaction datasets into JSON'}, {name:'JSON Validator',url:'https://meridianparagon.com/json-validator',note:'Validate structured data before feeding it to a model'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Create synthetic users and items for prototyping'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out click-through and conversion percentages'}, {name:'Average Mean Median Mode Calculator',url:'https://meridianparagon.com/average-mean-median-mode-calculator',note:'Summarise ratings with mean, median and mode'}]} />
