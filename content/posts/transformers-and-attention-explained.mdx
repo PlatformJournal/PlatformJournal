@@ -1,0 +1,127 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Almost every impressive AI system of the last several years — chatbots, code assistants, image generators, protein folders, speech recognisers — is built on one architecture: the transformer. At its heart sits a single operation, **attention**, that replaced decades of recurrent and convolutional machinery with something simpler, more parallel, and far more scalable. This article explains attention and transformers from first principles. We will build the idea up from a concrete problem, do the arithmetic by hand on a tiny example, and then assemble the full architecture piece by piece, including the variants that power today's large language models.
+
+## The problem attention solves
+
+Consider the sentence: "The animal did not cross the street because it was too tired." What does "it" refer to? You know instantly: the animal. A model processing this sentence needs a way for the representation of "it" to pull in information from "animal" several words earlier, while ignoring most other words. In another sentence, "The animal did not cross the street because it was too wide", the same word "it" must instead pull from "street". The relevant connection depends on content, not just distance.
+
+Older architectures struggled here. Recurrent neural networks processed words one at a time, squeezing everything into a fixed-size hidden state; information from early words faded, and training could not be parallelised across positions. Convolutions looked at fixed local windows, so connecting distant words required many layers. Attention takes a different approach: every position can directly look at every other position, and *how much* it looks is decided by the content of the words themselves. That one idea — content-based, all-to-all communication — is the whole trick. Everything else is engineering around it.
+
+## Queries, keys, and values
+
+Attention borrows its vocabulary from information retrieval. Each token's embedding vector x is projected through three learned matrices to produce:
+
+- A **query** q: what this token is looking for. Think of it as a search request.
+- A **key** k: what this token advertises about itself, like an index entry.
+- A **value** v: the information this token will actually contribute if selected.
+
+The separation between keys and values is subtle and important. A token can advertise one thing and deliver another. The word "it" might have a query that matches keys of nouns; a noun's key says "I am a noun, animate, singular", while its value carries the richer semantic content that "it" should absorb.
+
+For a sequence of n tokens, stack the queries into a matrix Q, keys into K, and values into V. The attention computation is then a single elegant formula:
+
+```text
+Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V
+```
+
+Read it left to right. Q K^T computes the dot product between every query and every key: an n-by-n matrix of relevance scores. Dividing by the square root of the key dimension, d_k, keeps those scores from growing so large that the softmax saturates and gradients vanish — a small detail that matters enormously in practice. Softmax turns each row of scores into weights that sum to one. Multiplying by V produces, for each token, a weighted average of all value vectors, weighted by relevance.
+
+## A tiny worked example
+
+Suppose we have three tokens with two-dimensional embeddings, and for simplicity let the projection matrices be identity, so q, k, and v all equal the embedding:
+
+| Token | Vector |
+| --- | --- |
+| animal | [1, 0] |
+| street | [0, 1] |
+| it | [0.9, 0.1] |
+
+The query of "it" dotted with the key of "animal" gives 0.9; dotted with "street" gives 0.1; dotted with itself gives 0.82. After scaling by sqrt(2) and applying softmax, the weights come out roughly [0.42, 0.24, 0.34]. The new representation of "it" is therefore 0.42 times the value of "animal", plus smaller contributions from "street" and itself. In a real model, the projections are learned, dimensions number in the thousands, and the weights can become extremely sharp — one token can attend almost exclusively to another when that is useful.
+
+```python
+import numpy as np
+
+def attention(Q, K, V):
+    d_k = K.shape[-1]
+    scores = Q @ K.T / np.sqrt(d_k)
+    scores = scores - scores.max(axis=-1, keepdims=True)  # stability
+    weights = np.exp(scores)
+    weights = weights / weights.sum(axis=-1, keepdims=True)
+    return weights @ V, weights
+
+X = np.array([[1.0, 0.0],   # animal
+              [0.0, 1.0],   # street
+              [0.9, 0.1]])  # it
+output, weights = attention(X, X, X)
+print(np.round(weights, 2))
+print(np.round(output, 2))
+```
+
+<Callout title="Attention is a weighted average, nothing more" tone="green">
+  Strip away the mystique and attention is soft, differentiable lookup: compare a query against keys, then blend values by similarity. Because every step is differentiable, the projections learn exactly what to look for and what to advertise, purely from the training objective.
+</Callout>
+
+## Multi-head attention: many conversations at once
+
+One attention operation computes one pattern of mixing. But language needs many kinds of relationships simultaneously: syntax, coreference, position, topic, copying. **Multi-head attention** runs several attention operations in parallel, each with its own learned projections operating on a slice of the embedding dimension. A model with dimension 4,096 and 32 heads gives each head 128 dimensions to work with. The head outputs are concatenated and projected back to the model dimension.
+
+Interpretability research has found heads with recognisable jobs: "previous token heads" that attend one position back, "induction heads" that find earlier occurrences of the current pattern and copy what followed — a mechanism believed to underlie much of in-context learning — and heads that track syntactic structure. Not every head is so legible, and functions are usually distributed, but the picture that emerges is of a division of labour learned entirely from data.
+
+## Making it causal: the mask
+
+For language modelling, a token must not see the future; otherwise predicting the next word would be trivial. Decoder models therefore apply a **causal mask**: before softmax, scores for positions ahead of the current one are set to negative infinity, giving them zero weight. Token 5 can attend to tokens 1 through 5, never to token 6. This single mask is what turns the transformer into an autoregressive generator, and it allows training to compute predictions for every position in parallel while respecting the no-peeking rule.
+
+Encoder models such as BERT use the opposite choice — full bidirectional attention — because their job is understanding rather than generation. Encoder–decoder models, the original 2017 design for translation, combine both, with cross-attention letting the decoder query the encoder's output. Modern LLMs are almost all decoder-only: one stack, causal mask, next-token prediction.
+
+## Position: telling the model about order
+
+Attention is inherently order-blind. Shuffle the input tokens and, without positional information, the outputs shuffle identically — the model cannot tell "dog bites man" from "man bites dog". Position must be injected.
+
+The original transformer added fixed sinusoidal patterns to embeddings. Learned absolute position embeddings came next, but they cannot extrapolate beyond the lengths seen in training. The current standard in most LLMs is **rotary position embeddings (RoPE)**: queries and keys are rotated by an angle proportional to their position, so their dot product naturally depends on relative distance. RoPE tends to degrade gracefully at longer contexts and plays well with techniques for extending context windows after training. Alternatives such as ALiBi, which adds a distance-based penalty directly to attention scores, pursue the same goal: make relative position a first-class citizen.
+
+## The rest of the block: feed-forward layers and residuals
+
+Attention moves information between positions, but a transformer block contains a second major component: a **feed-forward network** applied independently to each position. It expands the vector to a larger hidden size (often about four times the model dimension, or a gated variant such as SwiGLU in modern models), applies a non-linearity, and projects back down. In terms of parameter count, these layers usually hold the majority of the model. A productive mental model is that attention routes information while feed-forward layers transform and store it — many factual associations appear to be encoded in feed-forward weights, activated when the right pattern arrives.
+
+Around both sub-layers sit two pieces of plumbing that make deep stacks trainable:
+
+- **Residual connections**: each sub-layer's output is added back to its input, creating a "residual stream" that information flows through and each layer reads from and writes to. Gradients can travel down this highway without vanishing, which is what permits dozens or hundreds of layers.
+- **Layer normalisation**: each token's vector is rescaled to stable statistics. Modern models typically use RMSNorm and place it before each sub-layer (pre-norm), which further improves training stability.
+
+Stack 32, 64, or 80 such blocks, add an embedding layer at the bottom and a vocabulary projection at the top, and you have a large language model.
+
+| Component | Job | Analogy |
+| --- | --- | --- |
+| Token embedding | Turn token IDs into vectors | Giving each word a starting meaning |
+| Multi-head attention | Mix information across positions | A meeting where everyone hears everyone |
+| Feed-forward network | Transform each position; store knowledge | Individual thinking after the meeting |
+| Residual stream | Carry information through depth | A shared notebook every layer edits |
+| Layer norm | Keep activations stable | Volume control on every channel |
+| Output projection | Score every possible next token | A vote over the vocabulary |
+
+## Why transformers won: parallelism and scaling
+
+The transformer's triumph is as much about hardware as mathematics. Recurrent networks must process positions sequentially; a transformer processes the whole sequence at once, expressing nearly all computation as large matrix multiplications — exactly what GPUs and TPUs are built to accelerate. Training that would take years recurrently takes weeks. Just as important, transformers scale gracefully: make them wider, deeper, and feed them more data, and performance improves in smooth, predictable ways. The architecture has few inductive biases — it does not assume locality like a convolution or sequentiality like an RNN — so it can discover whatever structure the data contains, provided data and compute are plentiful. In an era of abundant text and accelerators, that trade was decisive.
+
+The cost is quadratic attention: n tokens produce an n-by-n score matrix, so doubling context length quadruples attention compute and memory. Much recent engineering attacks this. **FlashAttention** computes exact attention in tiles that fit in fast GPU memory, avoiding materialising the huge matrix. **Grouped-query attention** shares key/value heads among several query heads, shrinking the cache needed during generation. Sliding-window attention, sparse patterns, and state-space hybrids like Mamba explore trading exact all-to-all attention for cheaper approximations. The core idea, though, has proven remarkably durable.
+
+<Callout title="The KV cache, in one sentence" tone="orange">
+  During generation, keys and values for past tokens never change, so they are cached and reused; this is why generating each new token only requires computing attention for one new query against the cached keys, and why long contexts consume so much GPU memory.
+</Callout>
+
+## Putting it together
+
+Follow one token through a decoder LLM. Its embedding enters the residual stream. In each block, attention heads let it gather context — resolving pronouns, copying names, tracking structure — and feed-forward layers process what it has gathered, drawing on stored knowledge. Layer by layer, the representation of the final position becomes a summary of everything relevant to what comes next. The output projection turns that summary into probabilities over the vocabulary, one token is sampled, and the cycle repeats with the cache extended by one.
+
+That is the whole machine. No grammar module, no knowledge base, no planner — just learned projections, weighted averages, and non-linear transformations, repeated at scale. The surprise of the transformer era is not that this machinery works, but how much of intelligence-adjacent behaviour falls out of it when data, parameters, and compute grow together.
+
+## Key takeaways
+
+- Attention solves content-based information routing: each token queries others, matches against their keys, and blends their values by relevance.
+- The formula softmax(QK^T / sqrt(d_k))V, run in many parallel heads, is the core operation; different heads learn different relationship types.
+- Causal masking makes decoder transformers autoregressive; RoPE and similar schemes supply positional order that attention alone lacks.
+- Feed-forward layers hold most parameters and much stored knowledge, while residual connections and normalisation make deep stacks trainable.
+- Transformers won through parallelism and predictable scaling, with quadratic attention cost as the main price — addressed by FlashAttention, grouped-query attention, and related optimisations.
+
+<ToolLinks tools={[{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format attention implementations and other code for readability.'},{name:'JSON to TypeScript',url:'https://meridianparagon.com/json-to-typescript',note:'Turn model config JSON into typed interfaces.'},{name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Prototype tokenisation and text-cleaning patterns.'},{name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'Compare model outputs across prompts or temperatures.'},{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Estimate memory for weights and KV caches in GB and MB.'}]} />
