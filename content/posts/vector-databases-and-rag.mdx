@@ -1,0 +1,121 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Large language models know a lot, but what they know is frozen at training time, blended from the public internet, and impossible to audit. Ask one about your company's internal documentation, last week's policy change, or the exact wording of a contract, and it will either admit ignorance or — worse — improvise. **Retrieval-augmented generation (RAG)** is the standard answer to this problem: before the model answers, search a trusted collection of documents for relevant passages, paste those passages into the prompt, and instruct the model to answer from them. The search half of that pipeline usually runs on a **vector database**.
+
+This guide explains how vector search works, how a production RAG system is put together, where naive implementations fail, and which design decisions actually move answer quality. It is written for developers building their first serious system, and for technical readers who want to understand what is happening under the hood of the AI assistants now answering questions over private data.
+
+## Embeddings: meaning as geometry
+
+RAG begins with **embedding models** — neural networks, often transformer encoders, that convert a piece of text into a fixed-length vector of numbers, commonly 384 to 3,072 dimensions. The training objective arranges the space so that texts with similar meaning land near each other, even when they share no words. "How do I reset my password?" and "I forgot my login credentials" end up close together; "The quarterly report is due Friday" lands far away.
+
+Similarity is usually measured with **cosine similarity** — the cosine of the angle between two vectors — or equivalently dot product when vectors are normalised to unit length. Cosine ignores magnitude and compares direction, which suits embeddings well. Euclidean distance is the other common choice; with normalised vectors the two rankings coincide.
+
+The crucial insight is that this turns semantic search into geometry. Finding documents relevant to a question becomes finding points near the question's point. Everything else in this article — indexes, chunking, hybrid search — exists to make that geometric search fast, accurate, and useful at scale.
+
+## Why a special database?
+
+You could store embeddings in a regular database and compute similarity against every row. For a few thousand vectors, that brute-force scan is perfectly fine and honestly the right starting point. But production collections run to millions or hundreds of millions of vectors, each with hundreds of dimensions. Exact nearest-neighbour search over that volume, per query, at interactive latency, needs an index.
+
+Vector databases — systems such as pgvector (an extension for PostgreSQL), Pinecone, Weaviate, Qdrant, Milvus, and Chroma — combine three things: storage for vectors plus metadata, an **approximate nearest neighbour (ANN)** index, and filtering so search can be restricted by tenant, date, document type, or permissions. The word "approximate" is doing real work: ANN indexes trade a small amount of recall for enormous speed gains, returning near-best matches in milliseconds where exact search might take seconds.
+
+## How ANN indexes work
+
+The dominant index family is **HNSW** (hierarchical navigable small world graphs). Imagine building a multi-layer graph where each vector is a node connected to its near neighbours. The top layers are sparse expressways with long-range links; the bottom layer is dense and local. A search starts at the top, greedily hops toward the query, and descends layer by layer, refining as it goes. The result is logarithmic-ish search time with recall typically above 95% when parameters are tuned well. The costs are memory — the graph plus vectors usually want to live in RAM — and build time.
+
+The other classic approach is **IVF** (inverted file index), which clusters vectors with k-means and only searches the clusters nearest the query. IVF pairs naturally with **product quantisation**, which compresses vectors aggressively so huge collections fit in memory, at some recall cost. Disk-based indexes such as DiskANN push the frontier further, serving billion-scale collections from SSDs.
+
+| Index | Strengths | Weaknesses | Typical use |
+| --- | --- | --- | --- |
+| Flat (exact) | Perfect recall, simple | Slow beyond ~100k vectors | Prototypes, small corpora |
+| HNSW | Fast queries, high recall | Memory-hungry, slower builds | Most production RAG |
+| IVF + PQ | Compact, scales to billions | Recall loss, needs training | Very large collections |
+| DiskANN | Huge scale on SSD | More operational complexity | Web-scale search |
+
+For most teams the decision is simpler than the table suggests. If you already run PostgreSQL and your corpus is under a few million chunks, pgvector with an HNSW index is a pragmatic, low-operations choice. Dedicated vector databases earn their keep with larger scale, richer filtering, or managed infrastructure. What matters far more than the brand is everything around the index.
+
+## The indexing pipeline: from documents to chunks
+
+Before anything can be retrieved, documents must be ingested. The pipeline looks like this:
+
+1. **Extract** text from PDFs, HTML, wikis, tickets, and databases, preserving structure where possible — headings, tables, and code blocks carry meaning that flat text loses.
+2. **Chunk** the text into passages, typically 200–800 tokens, ideally splitting on semantic boundaries such as sections and paragraphs rather than fixed character counts.
+3. **Embed** each chunk, often with metadata attached: source document, section title, date, author, access permissions.
+4. **Store** vectors and metadata in the database, keeping a mapping back to the original text.
+
+Chunking is where quality is quietly won or lost. Chunks that are too small lose context — a sentence saying "this limit was raised to 30 days" is useless without knowing which limit. Chunks that are too large dilute the embedding: a 2,000-token passage about five topics has an averaged-out vector that matches none of them sharply, and it wastes prompt space when retrieved. Common refinements include overlapping adjacent chunks slightly, prepending the document title and section heading to each chunk before embedding, and **parent–child retrieval**: embed small chunks for precise matching, but return the larger parent section to the model for context.
+
+<Callout title="Chunk for the question, not the document" tone="green">
+  A good chunk is the smallest passage that fully answers a plausible question. When in doubt, look at real user questions and check whether any single chunk contains the complete answer. If answers routinely span chunk boundaries, your chunking strategy — not your model — is the bottleneck.
+</Callout>
+
+## The query pipeline: retrieve, rerank, generate
+
+At question time, the flow reverses. The user's question is embedded with the same model used at indexing time — this is non-negotiable, since vectors from different models live in incomparable spaces. The database returns the nearest chunks, typically the top 20 to 100 candidates. Then two optional but valuable stages refine them before generation.
+
+**Hybrid search** combines vector similarity with classic keyword search (BM25). This matters more than newcomers expect. Embeddings are fuzzy by design, which is wonderful for paraphrases and terrible for exact strings: error codes, product SKUs, surnames, and identifiers like "ERR_CONN_4021" are precisely the things keyword search nails and semantic search smears. Fusing both rankings, commonly with reciprocal rank fusion, consistently beats either alone on real corpora.
+
+**Reranking** applies a cross-encoder model to the candidate set. Unlike embedding models, which encode question and document separately, a cross-encoder reads them together and scores true relevance — slower per pair, but far more accurate. Retrieving 50 candidates cheaply and reranking down to the best 5 is a standard, high-value pattern.
+
+Finally, the surviving chunks are assembled into a prompt with instructions to answer from the provided context, cite sources, and say so when the context does not contain the answer. The model generates; your application renders citations back to the source documents. That last instruction — permission to say "I don't know" — is one of the cheapest hallucination controls available.
+
+```python
+# Sketch of a RAG query pipeline (framework-agnostic)
+def answer(question, db, embedder, reranker, llm, user):
+    query_vector = embedder.embed(question)
+    candidates = db.search(
+        vector=query_vector,
+        top_k=50,
+        filter={"tenant": user.tenant, "acl": user.groups},
+    )
+    keyword_hits = db.keyword_search(question, top_k=50)
+    fused = reciprocal_rank_fusion(candidates, keyword_hits)
+    top_chunks = reranker.rerank(question, fused)[:5]
+
+    context = "\n\n".join(
+        f"[{i}] {c.text}" for i, c in enumerate(top_chunks)
+    )
+    prompt = (
+        "Answer using only the context below. "
+        "Cite sources like [0]. If the context does not "
+        "contain the answer, say so.\n\n"
+        f"Context:\n{context}\n\nQuestion: {question}"
+    )
+    return llm.generate(prompt)
+```
+
+## Failure modes worth knowing
+
+RAG demos are easy; RAG systems that stay accurate are not. The recurring failure modes are instructive:
+
+- **Retrieval misses.** The answer exists in the corpus but the right chunk never surfaces — wrong chunk boundaries, vocabulary mismatch, or an embedding model weak in your domain or language. Measure retrieval separately from generation, or you will debug blind.
+- **Stale or duplicated content.** Old versions of documents outrank new ones, or near-duplicates fill the top-k with the same passage. Deduplication, versioning, and date-aware filtering are unglamorous and essential.
+- **Permission leaks.** If access control is applied after retrieval — or forgotten — the model can quote documents the user must never see. Enforce ACLs as metadata filters inside the search, and treat this as a security boundary, not a feature.
+- **Context stuffing.** More chunks is not always better. Irrelevant passages distract the model, increase cost and latency, and can introduce contradictions. Five sharp chunks usually beat twenty mediocre ones.
+- **Silent drift.** Embedding model upgrades change the vector space entirely; mixing old and new vectors corrupts search. Re-embed the corpus on model changes, and version your indexes.
+
+## Evaluating a RAG system
+
+You cannot improve what you do not measure, and RAG has two things to measure. **Retrieval quality**: given a set of questions with known relevant passages, what fraction appear in your top-k (recall@k), and how high do they rank? **Answer quality**: is the generated answer faithful to the retrieved context, and does it actually address the question? Frameworks such as RAGAS automate parts of this with model-graded metrics — faithfulness, answer relevancy, context precision — but a small hand-labelled set of 50 to 200 real questions, reviewed by a human, remains the ground truth that keeps automated metrics honest.
+
+Build that evaluation set before tuning anything. Then change one variable at a time — chunk size, embedding model, hybrid on or off, reranker on or off — and watch the numbers. Teams that skip this step end up tuning by vibes, and vibes do not survive contact with a growing corpus.
+
+<Callout title="Fine-tuning versus RAG" tone="orange">
+  Fine-tuning teaches a model behaviour, style, and format; RAG supplies facts. If your problem is "the model does not know our data", reach for retrieval first. If your problem is "the model knows but responds in the wrong shape", fine-tuning or better prompting is the tool. The two combine well, but they are not substitutes.
+</Callout>
+
+## Where the field is heading
+
+The frontier is moving beyond single-shot retrieval. **Agentic RAG** lets the model issue multiple searches, reformulate queries, and decide when it has enough evidence. **GraphRAG** builds entity graphs over a corpus to answer questions that require connecting facts across many documents. Multimodal embeddings retrieve images, tables, and audio alongside text. And long-context models keep raising the question of when retrieval is needed at all — though for large, changing, permission-controlled corpora, search-then-read remains cheaper, fresher, and more auditable than stuffing everything into a prompt.
+
+The fundamentals, however, are stable: embed well, chunk thoughtfully, search hybrid, rerank, ground the model in retrieved evidence, enforce permissions, and measure everything. Master those, and the vector database becomes what it should be — invisible infrastructure behind answers you can trust and trace.
+
+## Key takeaways
+
+- Embeddings turn meaning into geometry; vector databases make nearest-neighbour search over that geometry fast with ANN indexes such as HNSW.
+- Chunking quality determines retrieval quality: chunks should be the smallest passages that fully answer a plausible question, with metadata for filtering and citations.
+- Hybrid search (vectors plus BM25) and cross-encoder reranking are the two highest-value upgrades over naive vector-only retrieval.
+- Enforce access control inside the search itself, keep the corpus fresh and deduplicated, and give the model explicit permission to say it does not know.
+- Evaluate retrieval and answer quality separately with a labelled question set before tuning; change one variable at a time.
+
+<ToolLinks tools={[{name:'PDF to Text',url:'https://meridianparagon.com/pdf-to-text',note:'Extract clean text from PDFs before chunking and embedding.'},{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert tabular exports into JSON for ingestion pipelines.'},{name:'JSON Validator',url:'https://meridianparagon.com/json-validator',note:'Validate metadata and payloads before they enter your index.'},{name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate test documents and questions for evaluation sets.'},{name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format pgvector queries while debugging retrieval.'}]} />
