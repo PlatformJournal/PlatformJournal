@@ -1,0 +1,167 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+# Git Internals: Objects, References and Branches
+
+Most developers meet Git as a list of commands: add, commit, push, pull, merge, and the occasional panicked search for how to undo whatever just happened. That command-first view works until something goes wrong. A branch disappears, a rebase produces a history nobody recognises, or a file seems to vanish from a commit where it definitely used to live. At that moment, memorised commands stop helping, because the problem is no longer about syntax. It is about not knowing what Git actually stored.
+
+The good news is that Git's internals are surprisingly small. Underneath the friendly porcelain commands sits a simple content-addressable database: a store of immutable objects, each named by the hash of its contents, plus a handful of references that point at those objects. Once you understand blobs, trees, commits, tags, references, and the index, almost every confusing Git behaviour becomes predictable. Branches stop looking like copies of a project and reveal themselves as what they really are: tiny movable labels. Merges stop looking like magic and become graph operations. Even "lost" commits turn out to be merely unreferenced, usually still sitting in the object database waiting to be found.
+
+This article walks through that model from the ground up, with commands you can run in a scratch repository to see each piece for yourself.
+
+## Git is a content-addressable filesystem
+
+Git describes itself, in its own documentation, as a content-addressable filesystem with a version control interface built on top. Content-addressable means the name of a piece of data is derived from the data itself. When Git stores something, it builds a small header describing the type and size, appends the content, hashes the result (historically with SHA-1, with SHA-256 repositories now supported), and uses that hash as the object's identity. Identical content therefore always produces the identical name, no matter which machine, branch, or repository created it.
+
+That single design decision explains a great deal. Deduplication is automatic: if the same file content appears in fifty commits, it is stored once. Integrity checking is automatic: if a single byte changes, the hash no longer matches the name, and corruption is detectable. Sharing between repositories is efficient: two clones can compare hashes and transfer only the objects one side is missing. And history becomes tamper-evident, because a commit's hash covers its parent hashes, so rewriting an old commit changes every descendant's identity too.
+
+Objects live in the `.git/objects` directory. Loose objects are stored one per file, zlib-compressed, in a subdirectory named by the first two characters of the hash. Periodically, Git packs many objects into packfiles, where similar objects are stored as deltas against each other to save space. The packing is an optimisation; logically, the database is still just a map from hash to object.
+
+<Callout title="Try it yourself">
+Create a scratch repository, commit one small file, then look inside `.git/objects`. You will find a handful of files whose names are hashes. Those files, plus the references in `.git/refs`, are essentially your entire repository.
+</Callout>
+
+## The four object types
+
+Git has exactly four object types, and every repository, however large, is built from them.
+
+| Object | What it stores | What it points to |
+| --- | --- | --- |
+| Blob | The raw contents of one file | Nothing |
+| Tree | One directory level: names, modes, hashes | Blobs and other trees |
+| Commit | A snapshot pointer plus metadata | One tree, zero or more parent commits |
+| Tag (annotated) | A named, message-carrying pointer | Usually a commit |
+
+### Blobs: file contents without names
+
+A blob is pure content. It has no filename, no permissions beyond what the tree records, and no notion of which directory it belongs in. If you rename a file without changing a byte, Git creates no new blob; only the tree entry changes. If two files in different directories have identical contents, they share one blob. This is why Git is so good at tracking renames after the fact: identity follows content, not paths.
+
+You can create a blob by hand with the plumbing command `git hash-object -w`, which writes the object into the database and prints its hash, and read any object back with `git cat-file -p`.
+
+```bash
+echo "hello git" > greeting.txt
+git hash-object -w greeting.txt
+# 597a01390d9d634b8b63c68c716a5c7fb4c2a9c4 (example output)
+
+git cat-file -t 597a0139   # blob
+git cat-file -p 597a0139   # hello git
+```
+
+### Trees: directories as objects
+
+A tree represents one directory. Each entry records a mode (regular file, executable file, subdirectory, symlink, or submodule commit), a name, and the hash of the blob or subtree it refers to. A nested project is therefore a tree of trees, mirroring the folder structure, and a change deep in one folder creates new tree objects only along the path from that folder up to the root. Unchanged subtrees are shared between commits by hash, which is why committing a one-line change in a huge repository is still fast and small.
+
+```bash
+git cat-file -p HEAD^{tree}
+# 100644 blob 597a0139...  greeting.txt
+# 040000 tree 8f3b2c1a...  src
+```
+
+Note what a tree does not store: timestamps. Git deliberately does not record file modification times in trees, which is one reason checkouts set fresh timestamps and build systems that depend on them sometimes behave unexpectedly after switching branches.
+
+### Commits: snapshots with parents
+
+A commit object contains a pointer to a root tree, zero or more parent commit hashes, author and committer identities with timestamps, and a message. That is all. A commit does not store a diff. The familiar diff view is computed on demand by comparing two trees. This snapshot model is the deepest difference between Git and older systems that stored per-file deltas: every commit is a complete, self-contained picture of the project, assembled from shared parts.
+
+The parent pointers turn commits into a directed acyclic graph. A normal commit has one parent, a root commit has none, and a merge commit has two or more. Almost every history operation (log, blame, bisect, merge-base finding) is a graph traversal over these parent links.
+
+```bash
+git cat-file -p HEAD
+# tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+# parent 9f2c1ab3...
+# author Ada Example 1735689600 +0000
+# committer Ada Example 1735689600 +0000
+#
+# Add greeting file
+```
+
+<Callout title="The key insight" tone="orange">
+A commit is not a set of changes. It is a named snapshot plus pointers to its parents. Diffs, patches, and "what changed in this commit" are all derived views, computed by comparing snapshots.
+</Callout>
+
+### Annotated tags: objects that name objects
+
+An annotated tag is a real object with its own hash, message, tagger identity, and a pointer to its target, usually a commit. A lightweight tag, by contrast, is just a reference with no object behind it. Annotated tags are the right choice for releases because they carry who tagged what, when, and why, and they can be signed.
+
+## References: the movable labels
+
+Objects are immutable and named by hash, which is perfect for storage and terrible for humans. Nobody wants to type forty hexadecimal characters to mean "the latest work on the login feature". References solve this. A reference is simply a name that resolves to a hash, stored either as a small file under `.git/refs` or packed into `.git/packed-refs`.
+
+The important reference families are:
+
+| Reference | Example | Meaning |
+| --- | --- | --- |
+| Local branch | `refs/heads/main` | A movable pointer you commit onto |
+| Remote-tracking branch | `refs/remotes/origin/main` | Your last known position of a remote branch |
+| Tag | `refs/tags/v1.0.0` | A pointer meant not to move |
+| HEAD | `.git/HEAD` | Where you currently are |
+| Stash | `refs/stash` | A special reference with a reflog of stash entries |
+
+HEAD deserves special attention. Normally HEAD contains a symbolic reference, literally the text `ref: refs/heads/main`, meaning "I am on branch main, and my current commit is whatever main points at". When you commit, Git creates the new commit object and advances the branch reference to it; HEAD itself does not change. In a detached HEAD state, HEAD contains a raw hash instead, so new commits advance no branch at all. That is why work done in detached HEAD can seem to disappear: the commits exist, but no branch label follows them. They remain reachable through the reflog for a while, which is exactly the safety net described below.
+
+## Branches are pointers, not copies
+
+Creating a branch in Git writes a 41-byte file containing a hash. It copies nothing. Switching branches updates HEAD, then updates the index and working tree to match the target commit's tree. This is why branching is effectively free and why the standard advice to branch early and often is sound: a branch costs almost nothing until you commit divergent work onto it.
+
+It also explains behaviours that puzzle beginners. Deleting a branch deletes only the label, not the commits; if those commits are reachable from another branch or tag, nothing is lost at all, and even if they are not, the objects remain until garbage collection prunes unreachable objects after a grace period. Renaming a branch is a reference rename. Force-pushing is moving a remote reference to a commit that is not a descendant of its previous value, which is why it can orphan other people's work: their local references still point at the old graph.
+
+```bash
+git branch feature-login        # creates refs/heads/feature-login
+cat .git/refs/heads/feature-login
+git switch feature-login        # HEAD now says ref: refs/heads/feature-login
+git log --oneline --graph --all # see the graph the references label
+```
+
+## The index: the third tree
+
+Between the last commit and your working files sits the index, also called the staging area. The index is best understood as a proposed next tree: a flat list of path-to-blob entries that will become the tree of your next commit. `git add` hashes file contents into blobs (if new) and records them in the index. `git commit` turns the index into tree objects and creates a commit pointing at them. `git status` is essentially two comparisons: HEAD tree versus index (what is staged) and index versus working tree (what is modified but unstaged).
+
+Understanding the index demystifies partial staging, `git restore --staged`, and why a file can be simultaneously committed, staged, and modified in three different versions. It also explains merge conflicts at a mechanical level: during a conflicted merge, the index holds up to three versions of a path (the common ancestor, your version, and their version), and resolving the conflict means replacing those entries with a single agreed blob.
+
+<Callout title="A useful mental shortcut">
+HEAD is where you were, the index is what you are about to commit, and the working tree is what you are still editing. Almost every Git command moves content between these three places, or moves a reference.
+</Callout>
+
+## How merging really works
+
+Because commits form a graph, merging two branches starts by finding their merge base: the best common ancestor commit. Git then performs a three-way merge between the base tree, your tree, and their tree. Changes made on only one side are taken automatically; changes made on both sides to the same region conflict. If one branch is a direct descendant of the other, no merge commit is needed at all and Git simply fast-forwards the reference.
+
+Rebasing, by contrast, replays your commits onto a new base, creating brand-new commit objects with new parents and therefore new hashes, even though the trees and messages may be identical. The old commits are not edited; they are abandoned, reachable only through reflogs until pruning. This is the mechanical reason behind the golden rule of rebasing: never rebase commits that other people have based work on, because you are not moving their commits, you are replacing them with look-alikes and leaving their references pointing at the originals.
+
+Cherry-picking is the same idea at single-commit scale: compute the diff between a commit and its parent, apply it to your current tree, and create a new commit. The new commit is a different object from the original, which is why cherry-picked changes can later conflict with the original when branches merge.
+
+## Reflogs and recovery
+
+Every time a reference moves, Git appends an entry to that reference's reflog, recording the old hash, the new hash, who moved it, and why. Reflogs are local only; they are not pushed. They are also the reason "I deleted my branch" and "my rebase went wrong" are usually recoverable. `git reflog` shows where HEAD has been, and you can create a fresh branch at any hash you find there.
+
+```bash
+git reflog
+# a1b2c3d HEAD@{0}: rebase (finish): returning to refs/heads/feature
+# e4f5a6b HEAD@{1}: commit: Add password reset form
+
+git branch recovered-work e4f5a6b
+```
+
+Unreachable objects are eventually pruned by `git gc`, typically after a grace period measured in weeks for reflog-referenced objects. The practical lesson is to act promptly but not panic: the object database almost certainly still contains what you lost, and the reflog almost certainly remembers its hash.
+
+## Packfiles, deltas, and why clones are fast
+
+Loose objects are simple but wasteful at scale, so Git periodically packs objects into packfiles. Within a pack, objects are stored either whole or as deltas against a similar base object, and an index file allows fast lookup by hash. When you clone or fetch, the server computes the set of objects you lack and sends a pack containing exactly those, often delta-compressed against objects you already have. This is why fetching a small update to a large repository transfers kilobytes rather than megabytes, and why the first clone of a repository with years of history is still usually far smaller than the sum of every version of every file.
+
+## Putting the model to work
+
+With this model in mind, everyday mysteries dissolve. A commit hash changes after amending because the commit object changed. Two branches with identical trees but different histories are different graphs that happen to agree on content. `git reset --soft`, `--mixed`, and `--hard` differ only in whether they also reset the index and working tree after moving the branch reference. `git checkout` of a single file copies a blob from a tree into the index and working tree without moving HEAD at all.
+
+The most valuable habit this understanding builds is diagnostic: when Git surprises you, ask which objects exist, which references point where, and what the index contains. Commands like `git cat-file`, `git show-ref`, `git log --graph --all`, and `git reflog` answer those questions directly, without guessing. Git stops being a slot machine of memorised incantations and becomes what it always was underneath: a small, elegant database of snapshots, labelled by references you control.
+
+## Key takeaways
+
+- Git stores four immutable object types (blob, tree, commit, annotated tag), each named by the hash of its contents.
+- A commit is a complete snapshot plus parent pointers, not a diff; diffs are computed by comparing trees.
+- Branches, tags, and remote-tracking branches are references: tiny movable labels pointing at commit hashes.
+- HEAD normally points at a branch; in detached HEAD it points at a commit directly, so no branch advances with your commits.
+- The index is the proposed next tree, sitting between HEAD and your working files.
+- Merging is a three-way comparison against a common ancestor; rebasing and cherry-picking create new commit objects rather than moving old ones.
+- Reflogs remember where references have been, making most accidents recoverable if you act before garbage collection prunes unreachable objects.
+
+<ToolLinks tools={[{name:'Gitignore Generator',url:'https://meridianparagon.com/gitignore-generator',note:'Generate a clean .gitignore so only the right files enter your object database.'},{name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare two versions of code side by side, the same idea Git uses between trees.'},{name:'SHA Hash Generator',url:'https://meridianparagon.com/sha-hash-generator',note:'See how content hashing gives data a stable identity, just like Git objects.'},{name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'Spot line-by-line differences between any two blocks of text.'},{name:'Markdown Editor',url:'https://meridianparagon.com/markdown-editor',note:'Write and preview README files and docs before committing them.'}]} />
