@@ -8,7 +8,7 @@ const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;
 export function GET() {
   const items = [...posts].sort((a, b) => b.date.localeCompare(a.date)).map((post) => {
     const url = escape(absoluteUrl(`/posts/${post.slug}/`));
-    return `<item><title>${escape(post.title)}</title><link>${url}</link><guid isPermaLink="true">${url}</guid><description>${escape(post.description)}</description><category>${escape(post.category)}</category><dc:creator>${escape(post.author)}</dc:creator><pubDate>${new Date(`${post.date}T12:00:00Z`).toUTCString()}</pubDate></item>`;
+    return `<item><title>${escape(post.title)}</title><link>${url}</link><guid isPermaLink="true">${url}</guid><description>${escape(post.description)}</description><category>${escape(post.category)}</category><dc:creator>${escape(post.author)}</dc:creator><pubDate>${new Date(`${post.date}T12:00:00Z`).toUTCString()}</pubDate><enclosure url="${escape(absoluteUrl(post.image))}" type="image/jpeg"/></item>`;
   }).join('\n');
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -17,6 +17,8 @@ export function GET() {
 <link>${escape(absoluteUrl('/'))}</link>
 <description>${escape(SITE_DESCRIPTION)}</description>
 <language>en</language>
+<lastBuildDate>${new Date().toUTCString()}</lastBuildDate>
+<image><url>${escape(absoluteUrl('/icons/icon-512.png'))}</url><title>${escape(SITE_NAME)}</title><link>${escape(absoluteUrl('/'))}</link></image>
 <atom:link href="${escape(absoluteUrl('/rss.xml'))}" rel="self" type="application/rss+xml"/>
 ${items}
 </channel>

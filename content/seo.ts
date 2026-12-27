@@ -17,11 +17,11 @@ export const feeds = {
 
 export function pageMetadata({ title, description, path, image = DEFAULT_IMAGE, absoluteTitle, type = 'website' }: Options): Metadata {
   const url = absoluteUrl(path);
-  const images = [{ url: image, width: 1200, height: 630, alt: title }];
+  const images = [{ url: image, width: 1600, height: 900, alt: title, type: image.endsWith('.png') ? 'image/png' : 'image/jpeg' }];
   return {
     title: absoluteTitle ? { absolute: title } : title,
     description,
-    alternates: { canonical: url, types: feeds },
+    alternates: { canonical: url, languages: { en: url, 'x-default': url }, types: feeds },
     robots: { index: true, follow: true, googleBot: { index: true, follow: true, 'max-image-preview': 'large', 'max-snippet': -1, 'max-video-preview': -1 } },
     openGraph: { type, siteName: SITE_NAME, locale: 'en_US', title, description, url, images },
     twitter: { card: 'summary_large_image', title, description, images },
