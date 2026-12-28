@@ -1,0 +1,78 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Regular expressions are everywhere: validating input, searching logs, refactoring code, routing URLs. They are also infamous — write-only patterns, catastrophic backtracking that hangs servers, and validation regexes that reject valid email addresses while accepting nonsense. Both reputations come from the same source: regular expressions are a small formal language with precise semantics, implemented by engines with very different performance characteristics.
+
+This article explains what regular expressions actually are, how automata execute them, why backtracking engines can explode, what modern features exceed the classical theory, and how to use regexes safely in production.
+
+## A language for patterns
+
+Classical regular expressions, from Stephen Kleene's work in the 1950s, describe regular languages using three operations: concatenation, alternation, and repetition. The pattern ab*c means an a, followed by zero or more b characters, followed by c. Character classes, anchors, and quantifiers in modern syntax are conveniences layered on those primitives. The crucial theoretical fact is that regular languages correspond exactly to finite automata: machines with a fixed number of states and no memory beyond the current state.
+
+That correspondence explains both power and limits. A finite automaton can recognise email-shaped strings, numbers, and identifiers, but it cannot count arbitrarily: matching balanced parentheses of any depth is impossible for a true regular expression, because it would require unbounded memory. When a pattern seems to need counting or nesting, you need a parser, not a bigger regex.
+
+## From pattern to automaton
+
+Engines compile a pattern into a nondeterministic finite automaton, an NFA, where transitions may branch. Thompson's construction builds the NFA compositionally from the pattern structure. Execution then simulates all possible paths simultaneously, tracking a set of current states and advancing character by character. This simulation runs in time linear in the input length times the number of states — no input can make it explode. RE2, used by Google and available in many languages, and Rust's regex crate implement this approach, guaranteeing linear-time matching.
+
+Deterministic automata, DFAs, precompute transitions so each character causes exactly one state change, making matching extremely fast. The catch is state explosion: converting an NFA to a DFA can produce exponentially many states for some patterns. Hybrid engines cache DFA states lazily, computing them only as needed and falling back when the cache grows too large.
+
+## Backtracking engines and catastrophic failure
+
+Perl, Python, JavaScript, Java, and .NET use backtracking engines. Instead of simulating all paths, they try one path, and on failure rewind and try another. This enables expressive features — backreferences, lookaround, atomic grouping — that exceed regular languages. It also enables exponential blowups.
+
+The classic trigger is nested quantifiers over overlapping alternatives, such as (a+)+$ matched against a long string of a characters followed by a character that prevents matching. The engine tries every way of partitioning the a characters among the nested groups: exponentially many. A thirty-character input can hang a request handler. This is regular expression denial of service, ReDoS, and it has caused real outages at major companies through innocent-looking validation patterns.
+
+Defences layer up. Prefer linear-time engines where available. Audit patterns for nested quantifiers and ambiguous alternations. Anchor patterns and bound repetitions. Apply timeouts where the engine supports them, as .NET does. Test patterns against adversarial near-miss inputs, not just valid ones. And never run user-supplied regexes on a backtracking engine without isolation.
+
+<Callout title="The dangerous input is the almost-match">
+Catastrophic backtracking triggers on inputs that nearly match but ultimately fail, forcing the engine to explore every partition before giving up. Fuzz your patterns with long near-miss strings before shipping them.
+</Callout>
+
+## Features beyond the classical theory
+
+Modern regex flavours add conveniences that remain regular — character class subtraction, possessive quantifiers, atomic groups — and features that break regularity. Backreferences require remembering captured text: the pattern (a+) followed by a backreference matches doubled strings, which no finite automaton can recognise. Lookahead and lookbehind assert context without consuming it; bounded lookaround can be compiled away in principle, but backtracking engines implement it by recursion. Recursion and balancing groups in PCRE and .NET go further still, matching nested structures.
+
+These features are useful but cost portability and predictability. A pattern using lookbehind behaves differently across engines — JavaScript historically lacked it, Safari added it late, and Python restricts it to fixed width. Knowing which flavour you are writing for matters; regex is not one language but a family with incompatible dialects.
+
+## Greedy, lazy, and possessive quantifiers
+
+Quantifiers are greedy by default: a* consumes as much as possible, then backtracks if the rest of the pattern fails. Lazy quantifiers such as a*? consume as little as possible and expand on demand. The distinction changes match boundaries, especially with patterns like `<.*>` against HTML, which greedily swallows from the first opening bracket to the last closing one. Possessive quantifiers and atomic groups refuse to backtrack into what they consumed, which both optimises and changes semantics — a powerful tool for preventing ReDoS when used deliberately.
+
+Alternation order also matters in backtracking engines: the first alternative that allows an overall match wins, not the longest. The pattern cat|caterpillar matches cat inside caterpillar. POSIX engines instead prefer the longest match. Such dialect differences surprise developers moving patterns between grep, Python, and JavaScript.
+
+## Unicode: where patterns quietly break
+
+Text is not ASCII. The dot may or may not match newline; word characters and boundaries depend on Unicode flags; case-insensitive matching involves foldings where characters map to multiple others, like the German sharp s. Grapheme clusters mean a visible character may be several code points, so quantifiers counting code points can split emoji and accented letters. Modern engines offer Unicode property escapes such as `\p{Letter}` that express intent directly. Validation patterns written with ASCII assumptions reject legitimate international names — a correctness and inclusion bug, not merely a technical one.
+
+## Using regexes well
+
+Reach for a regex when the pattern is genuinely regular: tokenising, searching, extracting fields from structured text, simple validation of shape. Reach for a parser when structure nests or validation is semantic — email addresses, URLs, and HTML all have specifications and libraries that outperform hand-rolled patterns. The famous email regex that fills a page still accepts invalid addresses and rejects valid ones; checking for an at sign and sending a confirmation message beats it in practice.
+
+Write patterns for readers: use verbose mode with comments where supported, name capture groups, build complex patterns from tested fragments, and keep a test suite of matching and non-matching examples beside the pattern. Prefer explicit character classes over the dot. Anchor full-string validation at both ends, remembering that dollar anchors may match before a trailing newline in some flavours — a classic validation bypass.
+
+| Engine family | Examples | Worst-case time | Backreferences |
+| --- | --- | --- | --- |
+| Backtracking | PCRE, Python re, JavaScript | Exponential | Yes |
+| Automata simulation | RE2, Rust regex | Linear | No |
+| DFA / hybrid | RE2 internals, Hyperscan | Linear, fast | No |
+| POSIX | grep -E, awk | Polynomial | Limited |
+
+## A worked example of ambiguity
+
+The pattern (a|aa)+$ against a string of twenty-nine a characters followed by b is a compact demonstration of exponential ambiguity. Each a can be consumed either as a single-character alternative or as half of a two-character alternative, so the number of ways to partition the string grows like the Fibonacci numbers, and the backtracking engine explores them all before concluding that the final b prevents a match. Adding one more a roughly multiplies the work by the golden ratio; a few dozen characters suffice to hang a thread. The same pattern on a linear-time engine finishes instantly, because state-set simulation merges equivalent paths instead of enumerating them. When reviewing patterns, look for exactly this shape: a repeated group whose alternatives can match the same text in multiple ways, followed by something that can fail. Rewriting to a single unambiguous quantifier, a+a* in spirit, removes the ambiguity entirely.
+
+Finally, remember that matching is rarely the whole task: replacement strings have their own dialect differences, capture group numbering shifts when patterns are edited, and global matching with lastIndex state in JavaScript has surprised generations of developers. Treat regex code as code, with tests, review, and the same suspicion you would apply to any parser.
+
+## Key takeaways
+
+- Regular expressions describe regular languages, exactly the languages finite automata recognise.
+- Balanced nesting and arbitrary counting exceed regex power; use a parser there.
+- Automata-based engines guarantee linear-time matching; backtracking engines can explode exponentially.
+- Nested quantifiers over near-miss inputs cause ReDoS; audit, anchor, bound, and timeout.
+- Backreferences and lookaround exceed classical regex and vary across dialects.
+- Greedy versus lazy quantifiers and alternation order change match boundaries.
+- Unicode flags and property escapes prevent silent breakage on real text.
+- Validate shape with regex if needed, but validate meaning with parsers and confirmation flows.
+
+<ToolLinks tools={[{name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test patterns against matching and near-miss inputs interactively.'},{name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'Compare expected and actual matches while refining a pattern.'},{name:'Line Sorter',url:'https://meridianparagon.com/line-sorter',note:'Sort extracted matches to spot duplicates and outliers.'},{name:'Word Counter',url:'https://meridianparagon.com/word-counter',note:'Measure input sizes when stress-testing patterns for ReDoS.'},{name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate realistic test strings for validation patterns.'}]} />

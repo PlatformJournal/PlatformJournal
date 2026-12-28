@@ -1,0 +1,82 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+You submit a pod to Kubernetes and, moments later, it is running on some machine in the cluster. Behind that small miracle sits the scheduler: a control-plane component that watches for pods without a node, decides where each should run, and records the decision. It sounds simple — pick a machine with room — but production scheduling must balance resources, hardware, topology, cost, fairness, and failure domains, all while the cluster changes underneath it.
+
+This article explains the scheduling cycle, filtering and scoring, resource requests and limits, affinity and taints, preemption, and the operational mistakes that leave pods pending forever.
+
+## Where the scheduler fits
+
+Kubernetes is declarative: you describe desired state, and controllers reconcile reality toward it. When a deployment creates a pod, the pod object exists in etcd with no node assigned. The scheduler watches for such unassigned pods, picks a node, and writes the assignment back through the binding API. The kubelet on that node then pulls images and starts containers. The scheduler never runs containers itself; it only decides placement.
+
+That separation matters. Scheduling decisions are made from cached cluster state, refreshed by watching the API server. The scheduler assumes pods it has assigned will consume resources even before kubelets confirm, so it tracks assumed pods to avoid overcommitting nodes during bursts. If binding fails, assumptions roll back.
+
+## The scheduling cycle: filter, then score
+
+For each pod, the scheduler runs a cycle with two main phases. In the filtering phase, predicates eliminate nodes that cannot run the pod: insufficient CPU or memory for its requests, unsatisfied node selectors or affinity rules, taints the pod does not tolerate, volume or topology constraints that cannot be met, ports already in use. If no node survives filtering, the pod stays pending and the scheduler records events explaining why — the first place to look when a pod will not schedule.
+
+Surviving nodes enter the scoring phase, where priority functions rank them. Default scoring favours balanced resource use, spreading pods across nodes, and nodes whose requested resources leave sensible headroom. Scores are weighted and summed; the highest-scoring node wins, with ties broken randomly. Modern Kubernetes implements this through the scheduling framework, a plugin architecture with extension points — queue sorting, pre-filter, filter, post-filter, pre-score, score, reserve, permit, bind — letting platform teams inject custom logic such as cost-aware or GPU-aware placement without forking the scheduler.
+
+Scheduling is greedy and one pod at a time. The scheduler does not solve a global optimisation across all pending pods; it places each pod well given current state. Queue ordering, influenced by priority classes, decides which pods get first pick of capacity.
+
+## Requests, limits, and quality of service
+
+Resource requests are the scheduler's currency. A pod requesting two CPUs and four gibibytes of memory is placed only on a node whose allocatable capacity minus already-requested resources can cover it. Actual usage is irrelevant to placement; requests are reservations. Setting requests too low causes overcommit and noisy neighbours; too high strands capacity and leaves pods pending on apparently empty machines.
+
+Limits are a runtime concept enforced by the kubelet and kernel cgroups, not the scheduler. CPU limits throttle; memory limits kill containers that exceed them. The combination of requests and limits determines quality-of-service class: Guaranteed when requests equal limits for all containers, BestEffort when nothing is requested, Burstable otherwise. Under memory pressure, the kubelet evicts BestEffort and Burstable pods first. Mature teams set requests from measured usage percentiles and treat limits, especially CPU limits, with suspicion because throttling can add latency even when the node has idle CPU.
+
+<Callout title="Pending pods are usually a requests problem">
+When a pod stays pending, read its events. The common causes are requests larger than any node's allocatable capacity, unsatisfiable affinity or topology rules, untolerated taints, and volume constraints pinning the pod to a zone without capacity.
+</Callout>
+
+## Affinity, anti-affinity, and topology spread
+
+Node affinity steers pods toward labelled nodes — GPU machines, specific zones, particular instance types — in required or preferred forms. Pod affinity and anti-affinity express relationships between pods: co-locate a cache with its application, or spread replicas so one node failure cannot kill them all. Required anti-affinity on hostname guarantees replicas land on different nodes, but also caps replica count at node count; preferred rules degrade gracefully.
+
+Topology spread constraints generalise this: declare a topology key such as zone or hostname and a maximum skew, and the scheduler balances pods across domains. They are the modern tool for high availability across availability zones. The catch is interaction with autoscaling and capacity: strict spread rules can block scheduling when one zone is full, forcing a choice between availability ideals and running at all.
+
+## Taints and tolerations
+
+Taints repel pods from nodes; tolerations let specific pods ignore specific taints. They invert affinity: instead of pods choosing nodes, nodes declare who may come. Dedicated GPU nodes taint themselves so only GPU workloads land there. Kubernetes itself taints nodes that are not ready, under pressure, or being drained, with tolerations controlling how long pods linger before eviction. The control-plane taint keeps ordinary workloads off control-plane nodes.
+
+## Priority and preemption
+
+Priority classes give pods relative importance. When a high-priority pod cannot schedule, the scheduler may preempt — evict — lower-priority pods to make room, choosing victims that free enough resources with minimal disruption. Preemption is how critical system pods reclaim space from batch jobs. It also creates churn if priorities are misassigned: a steady stream of high-priority pods can repeatedly evict and reschedule low-priority work, wasting resources. Pod disruption budgets limit voluntary evictions but do not stop preemption of lower-priority pods by design; they influence victim selection.
+
+## Volumes, zones, and the binding delay
+
+Stateful workloads complicate placement because volumes live in specific zones, sometimes on specific nodes. The scheduler must place the pod where its persistent volume can attach. WaitForFirstConsumer volume binding mode delays provisioning until scheduling, so the volume is created in the zone the scheduler chose — essential for topology-aware placement. Without it, a volume created in the wrong zone can make a pod permanently unschedulable.
+
+## Autoscaling interacts with scheduling
+
+The cluster autoscaler watches for pending pods and adds nodes; Karpenter goes further, provisioning right-sized nodes directly in response to pending pod requirements. Both depend on accurate requests and constraints: a pod with impossible affinity will trigger futile scale-up attempts or sit pending while autoscalers churn. Descheduling — evicting pods to rebalance after nodes are added — is a separate concern handled by the descheduler, since the scheduler never moves running pods on its own.
+
+## Failure modes worth knowing
+
+Hot nodes arise when scoring spreads by requests but actual usage concentrates; right-sizing requests is the fix. Fragmentation leaves many nodes each with a little free capacity but none fitting a large pod; bin-packing scoring profiles trade spread for consolidation. Noisy scheduling latency appears at scale when thousands of pods queue; the framework's percentage-of-nodes-to-score setting caps scoring work per cycle. And the oldest trap: scheduling succeeds but the pod crash-loops — placement was never the problem.
+
+| Mechanism | Question it answers |
+| --- | --- |
+| Requests | Does this node have reserved room for the pod? |
+| Filtering | Which nodes are allowed at all? |
+| Scoring | Which allowed node is best? |
+| Affinity / spread | How should pods relate to nodes and each other? |
+| Taints / tolerations | Which pods may use this node? |
+| Priority / preemption | Who wins when capacity is scarce? |
+
+## A worked example
+
+Consider a three-node cluster where each node offers eight CPUs and thirty-two gibibytes of memory, and a deployment asks for six replicas each requesting one CPU and two gibibytes, with required anti-affinity on hostname and a topology spread constraint across two zones. Filtering removes any node already hosting a replica of the same deployment, so at most three replicas can ever schedule, one per node, no matter how much capacity remains. The remaining three pods stay pending, and their events cite the anti-affinity rule rather than resource shortage. If the team actually wanted six replicas, the correct fix is preferred anti-affinity or a spread constraint with a hostname topology key and a maximum skew of one, which balances replicas across nodes without making placement impossible. This pattern — a correctness rule silently capping scale — is among the most common scheduling surprises, and it illustrates why constraints should be reviewed whenever replica counts or node counts change. Scheduling rules are capacity policy, and they deserve the same review as the resource requests themselves.
+
+## Key takeaways
+
+- The scheduler only assigns pods to nodes; kubelets run them.
+- Each cycle filters out impossible nodes, then scores the rest and picks the best.
+- Requests are reservations that drive placement; limits are runtime enforcement.
+- Affinity, anti-affinity, and topology spread express placement relationships and availability goals.
+- Taints repel pods unless tolerated, reserving nodes for special workloads.
+- Priority and preemption let critical pods displace less important ones.
+- Volume topology and autoscaling must agree with scheduling constraints or pods stay pending.
+- Pending pod events almost always name the real cause; read them first.
+
+<ToolLinks tools={[{name:'JSON to YAML',url:'https://meridianparagon.com/json-to-yaml',note:'Convert manifests between JSON and YAML while debugging pod specs.'},{name:'Cron Expression Generator',url:'https://meridianparagon.com/cron-expression-generator',note:'Build schedules for CronJobs that the scheduler will place.'},{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert memory requests between Mi, Gi, and bytes accurately.'},{name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out headroom percentages when right-sizing requests.'},{name:'Subnet Calculator',url:'https://meridianparagon.com/subnet-calculator',note:'Plan node and pod network ranges for new clusters.'}]} />

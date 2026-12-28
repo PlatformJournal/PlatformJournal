@@ -1,0 +1,77 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Almost every production database you will ever use is replicated: copies of the data live on multiple machines so that a hardware failure is an inconvenience rather than a catastrophe, and so reads can spread across replicas. Yet replication is where subtle data-loss and stale-read bugs breed. A write acknowledged by the primary may vanish in a failover. A read from a replica may miss the update the same user made a second earlier. Understanding replication means understanding exactly what is copied, when, and what guarantees survive failures.
+
+This article covers primary-replica and multi-primary topologies, synchronous versus asynchronous replication, replication lag, failover, read-your-writes consistency, and the operational practices that keep replicated databases honest.
+
+## Why replicate at all
+
+Replication serves three goals that are often confused. Availability: if the primary dies, a replica can take over. Durability: copies on multiple machines survive disk and datacentre failures. Read scaling: replicas serve read queries, offloading the primary. A design optimised for one goal may compromise another; synchronous replication to a distant datacentre maximises durability while hurting write latency, and read replicas optimised for analytics may lag far behind.
+
+Replication is not backup. A mistaken DELETE replicates faithfully to every copy within milliseconds. Backups and point-in-time recovery remain necessary, and conflating the two has ended companies.
+
+## Primary-replica replication
+
+The dominant topology is single-primary, also called leader-follower. All writes go to the primary, which records them in a write-ahead log. Replicas stream that log, replay changes in order, and serve reads. PostgreSQL streaming replication, MySQL binlog replication, and MongoDB replica sets all follow this shape, differing in log format and failover machinery.
+
+Log-based replication can be physical, shipping raw page changes, or logical, shipping row-level operations. Physical replication is fast and exact but ties replicas to the same major version and storage layout. Logical replication decodes changes into operations that can feed different versions, subsets of tables, analytics pipelines, or change-data-capture consumers — at the cost of complexity around schema changes and sequences.
+
+## Synchronous versus asynchronous
+
+In asynchronous replication, the primary acknowledges a write as soon as it is durable locally, then streams it to replicas. This is fast and the default almost everywhere, but a primary crash can lose acknowledged writes that had not yet reached any replica. The window is usually milliseconds to seconds — small, and absolutely not zero.
+
+Synchronous replication waits for at least one replica to confirm receipt, or full application, before acknowledging. PostgreSQL offers levels from remote-write to remote-apply; MySQL semi-synchronous waits for one replica to receive the transaction. The guarantee improves: acknowledged writes survive primary loss. The costs are write latency coupled to replica distance and availability coupling — if the synchronous replica dies, writes stall or the system must degrade to asynchronous, a decision that should be explicit rather than accidental. Quorum-based systems generalise this: acknowledge when a majority holds the write, as in Raft-based databases, tolerating minority failures without losing committed data.
+
+<Callout title="Acknowledged does not mean everywhere">
+With asynchronous replication, a successful write response means the primary has it. If the primary dies before streaming, that write is gone and a promoted replica will never see it. Choose synchrony based on what losing acknowledged writes would cost.
+</Callout>
+
+## Replication lag and stale reads
+
+Replicas apply changes after the primary, so they are always somewhat behind. Lag grows with write bursts, long transactions, replica hardware limits, network distance, and single-threaded apply bottlenecks. Reading from a replica therefore returns data as of some past moment. For many features — product catalogues, dashboards, search indexing — that is fine. For others it produces classic bugs: a user updates their profile, reloads, and sees the old value because the read hit a lagging replica; a payment check misses a just-recorded payment.
+
+Mitigations form a toolbox. Read-your-writes routing sends a user's reads to the primary briefly after they write, or tracks the log position of their write and only reads from replicas that have replayed past it. Monotonic reads pin a session to one replica so time never appears to go backwards. Causal consistency tokens carry dependency information across services. The simplest correct approach — read from the primary when freshness matters — is often affordable if applied selectively rather than universally.
+
+Lag must be monitored in both bytes and seconds, with alerts before it becomes user-visible. A replica silently hours behind is not an availability asset; promoting it during an incident would lose hours of data.
+
+## Failover: the dangerous moment
+
+When the primary fails, something must promote a replica and redirect clients. Managed services and tools such as Patroni automate this with health checks and consensus about leadership. The hazards are well known. Split-brain occurs when the old primary, merely partitioned rather than dead, keeps accepting writes while a new primary is promoted; fencing — ensuring the old primary cannot write — is essential. Choosing the most up-to-date replica minimises data loss but requires comparing log positions under time pressure. Clients must discover the new primary through DNS, proxies, or driver awareness, and connection pools holding stale endpoints cause lingering errors.
+
+Failover testing is the difference between a plan and a hope. Teams that regularly kill primaries in staging, and occasionally in production through game days, discover fencing gaps and client retry bugs while stakes are low.
+
+## Multi-primary and conflict resolution
+
+Multi-primary replication lets several nodes accept writes, appealing for multi-region active-active deployments. The price is write conflicts: the same row updated in two regions concurrently. Systems resolve conflicts by last-writer-wins timestamps, version vectors, application-level merge logic, or conflict-free replicated data types whose operations commute by design. Each choice loses or complicates something. Last-writer-wins silently discards updates and depends on clock quality. True multi-region strong consistency requires consensus across regions and pays cross-region latency on every write, which physics will not negotiate.
+
+Many systems therefore choose single-primary per dataset with regional read replicas, accepting that writes travel to one region. Sharding can distribute primaries across regions by tenant or geography so most writes stay local.
+
+## Replication and schema change
+
+Schema migrations interact painfully with replication. Adding a column is usually safe; renaming or dropping one can break replicas or logical decoding consumers mid-deployment. Expand-and-contract migrations — add new structure, backfill, switch reads, remove old — keep every intermediate state compatible. Long-running backfills generate enormous log volume and lag; throttling and batching protect replicas. In logical replication, primary keys matter: updates and deletes without replica identity full may not replicate correctly.
+
+| Mode | Write acknowledgement | Data loss on primary crash | Write latency |
+| --- | --- | --- | --- |
+| Asynchronous | Primary durable | Possible, recent writes | Lowest |
+| Semi-synchronous | One replica received | Unlikely for acknowledged writes | Moderate |
+| Synchronous apply | Replica applied | None for acknowledged writes | Highest |
+| Quorum consensus | Majority stored | None for committed writes | Majority round trip |
+
+## Measuring lag correctly
+
+Lag measurement itself causes confusion. Time-based lag compares the timestamp of the last replayed transaction with the current clock, which makes an idle replica appear to lag by the time since the last write even though it is fully caught up. Byte-based lag measures log distance, which is precise about volume but says nothing about how long replay will take. The most useful operational signal combines both with apply throughput: how many seconds of primary traffic remain unapplied, estimated from replay rate. Managed services expose these metrics differently, and dashboards that chart only one number routinely mislead incident response. Before trusting a replica for failover or fresh reads, verify what its lag metric actually measures, and test it under load rather than at idle, when every replica looks healthy.
+
+Connection routing completes the picture. Application frameworks increasingly support read-write splitting, sending writes and freshness-critical reads to the primary while distributing other reads across replicas. The routing layer must handle failover transparently, drain connections from a demoted primary, and avoid stampeding a newly promoted replica with the full read load before its caches warm. Replication topology and application routing are one system, and they should be designed and tested together.
+
+## Key takeaways
+
+- Replication provides availability, durability, and read scaling, but never replaces backups.
+- Single-primary log shipping dominates; physical and logical replication trade exactness for flexibility.
+- Asynchronous replication can lose acknowledged writes on primary failure; synchronous and quorum modes trade latency for safety.
+- Replica reads are stale by the replication lag; use read-your-writes routing or primary reads where freshness matters.
+- Failover needs fencing against split-brain and regular testing.
+- Multi-primary writes force conflict resolution; last-writer-wins discards data silently.
+- Expand-and-contract migrations and throttled backfills keep replicas healthy during change.
+
+<ToolLinks tools={[{name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format replication status and lag queries for readability.'},{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert exported replica metrics into JSON for dashboards.'},{name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Compare primary and replica timestamps when measuring lag.'},{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert WAL volumes between bytes, MB, and GB.'},{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Verify replica connectivity during failover drills.'}]} />

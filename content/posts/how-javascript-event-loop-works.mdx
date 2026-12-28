@@ -1,0 +1,89 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+JavaScript is famously single-threaded, yet it juggles network requests, timers, animations, and user input without freezing — most of the time. The mechanism behind that juggling act is the event loop, and misunderstanding it produces some of the most confusing bugs in web development: code that runs in a surprising order, interfaces that stutter despite fast hardware, and promises that resolve later than expected.
+
+This article explains the call stack, the task and microtask queues, rendering steps, and how Node.js extends the model with its own phases. Once the model clicks, asynchronous JavaScript stops feeling like magic and starts feeling like scheduling — which is exactly what it is.
+
+## One thread, one call stack
+
+A JavaScript engine such as V8 executes your code on a single thread with one call stack. When a function is called, a frame is pushed; when it returns, the frame pops. The stack is strictly last-in, first-out, and while any frame is running, nothing else in your JavaScript can run. There is no preemption: a function that loops for five seconds blocks clicks, timers, and rendering for five seconds.
+
+So where does asynchrony come from? From the host environment — the browser or Node.js — which provides APIs that work outside the JavaScript thread. Timers, network requests, file I/O, and user events are handled by the host. When they complete, the host does not interrupt running JavaScript. Instead it queues a callback, and the event loop decides when that callback runs.
+
+## The event loop in one sentence
+
+The event loop repeatedly does three things: run one task from the task queue to completion, then drain the microtask queue completely, then give the browser a chance to render. Then it repeats. Everything surprising about JavaScript timing follows from those three steps and the rule that each step runs to completion without interruption.
+
+A task, sometimes called a macrotask, is a discrete unit of work: the initial script, a setTimeout callback, a click handler, a network response handler. Tasks are queued in order and run one at a time. If a click happens while a long task runs, the click handler waits in the queue. This is why a busy page feels unresponsive: input is not lost, just delayed behind whatever is executing.
+
+## Microtasks: promises jump the queue
+
+Microtasks are smaller callbacks queued by promises, queueMicrotask, and MutationObserver. The rule is strict: after each task finishes — and after each microtask — the engine drains the entire microtask queue before moving on, including microtasks queued by other microtasks.
+
+That rule explains the classic ordering puzzle. Consider code that logs A, schedules a setTimeout logging B, creates a resolved promise logging C, and logs D. The output is A, D, C, B. The synchronous script is the first task, so A and D print immediately. Then microtasks drain, printing C. Only then does the next task, the timer callback, print B.
+
+```js
+console.log("A");
+setTimeout(() => console.log("B"), 0);
+Promise.resolve().then(() => console.log("C"));
+console.log("D");
+// Output: A, D, C, B
+```
+
+Microtasks also run between individual callbacks, not just after whole tasks. If a click handler queues a promise continuation, that continuation runs before the next click handler, even if the click already happened. This gives promise-based code a strong ordering guarantee, but it carries a hazard: a microtask that endlessly queues more microtasks starves everything else, including rendering and input, forever. The page appears frozen even though each individual callback is tiny.
+
+<Callout title="await is microtask scheduling">
+An async function runs synchronously until its first await. The rest of the function is queued as a microtask when the awaited promise settles. That is why code after an await never runs in the same synchronous turn, even for already-resolved promises.
+</Callout>
+
+## Rendering happens between tasks
+
+Browsers aim to repaint about sixty times per second, giving each frame a budget of roughly sixteen milliseconds. Rendering steps — style calculation, layout, paint, compositing — normally run after the microtask queue drains and before the next task, aligned with the display refresh. requestAnimationFrame callbacks run just before paint, which is why they are the right place for animation updates: changes made there appear in the very next frame.
+
+If a task plus its microtasks exceed the frame budget, frames drop and animation stutters. Worse, visual updates made during a long task are invisible until the task ends, because the browser cannot paint mid-task. A spinner shown and hidden inside one synchronous block never appears on screen at all. To let the browser paint, you must yield: split work across tasks with setTimeout, requestAnimationFrame, or newer scheduling APIs.
+
+Input handling follows the same logic. Browsers may coalesce rapid events such as mousemove or scroll, but each handler is still a task competing with your other work. Heavy handlers delay the next frame, which users perceive as lag between touching and seeing a response. The interaction-to-next-paint metric exists precisely because this delay is so common.
+
+## Timers are promises, not guarantees
+
+setTimeout with a delay of zero does not mean run now; it means queue a task no earlier than the next loop iteration, after the current task and all microtasks. Browsers also clamp nested timers: after several levels of nesting, the minimum delay becomes about four milliseconds. Background tabs throttle timers aggressively, sometimes to once per minute, to save battery. Any code that assumes precise timer behaviour will eventually be surprised.
+
+setInterval has its own trap: if callbacks take longer than the interval, executions bunch up or drift depending on the implementation. For clocks and polling, computing the next delay from the current time is more robust than trusting fixed intervals.
+
+## Node.js: the same idea, more phases
+
+Node.js uses the libuv library to run its event loop, organised into phases: timers, pending callbacks, idle and prepare, poll, check, and close callbacks. Each phase has its own queue. The poll phase waits for I/O; setImmediate callbacks run in the check phase; process.nextTick callbacks, like microtasks, run before the loop continues — in fact nextTick has priority over promise microtasks in Node.
+
+The practical differences matter. In Node, setTimeout with zero and setImmediate have an ordering that depends on context: inside an I/O callback, setImmediate always wins; at the top level, timing is not guaranteed. Recursive process.nextTick calls can starve I/O just as recursive microtasks starve rendering. And because Node has a thread pool for file system and DNS work, some operations complete on other threads and queue their callbacks into the loop.
+
+## Workers: escaping the single thread
+
+Web Workers and Node worker threads run JavaScript on separate threads with their own event loops. They cannot touch the DOM, and they communicate by message passing with structured cloning of data. Workers are the correct answer for CPU-heavy work — image processing, parsing large files, cryptography — because no amount of clever scheduling makes a single thread do two computations at once. The main thread stays responsive while workers crunch.
+
+SharedArrayBuffer and Atomics allow genuinely shared memory between workers, but they require cross-origin isolation headers in browsers and reintroduce the data-race problems JavaScript was designed to avoid. Message passing remains the default for good reason.
+
+## Practical rules that prevent jank
+
+First, keep tasks short. Break long computations into chunks and yield between them, checking elapsed time rather than counting iterations. Second, prefer microtasks for ordering, not for heavy work; they delay rendering just as surely as synchronous code. Third, animate with requestAnimationFrame and transform or opacity properties that avoid layout. Fourth, move CPU-bound work to workers. Fifth, measure with performance tooling: long-task observers in the browser flag tasks over fifty milliseconds, which is a useful threshold for user-perceptible delay.
+
+| Queue or mechanism | Runs when | Typical sources |
+| --- | --- | --- |
+| Call stack | Immediately, to completion | Synchronous function calls |
+| Microtask queue | After each task and microtask, fully drained | Promise continuations, queueMicrotask |
+| Task queue | One per loop iteration | Timers, events, network callbacks |
+| Rendering | Between tasks, aligned to refresh | requestAnimationFrame, paint |
+| Worker threads | In parallel, separate loop | Web Workers, worker_threads |
+
+## Key takeaways
+
+- JavaScript runs on one thread with one call stack; running code is never preempted.
+- The host queues callbacks; the event loop runs one task, drains all microtasks, then may render.
+- Promise continuations are microtasks, so they run before timers and before the next event handler.
+- Endless microtask chains starve rendering and input just like an infinite loop.
+- Browsers cannot paint during a task, so long tasks cause dropped frames and unresponsive input.
+- Timers specify a minimum delay, not an exact schedule, and background tabs throttle them.
+- Node.js adds libuv phases and process.nextTick priority on top of the same core model.
+- Workers provide real parallelism for CPU-heavy work while keeping the main thread responsive.
+
+<ToolLinks tools={[{name:'JavaScript Minifier',url:'https://meridianparagon.com/javascript-minifier',note:'Minify scripts so the first task parses and runs sooner.'},{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Reformat tangled asynchronous code to trace its execution order.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Inspect payloads arriving in network callbacks.'},{name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Check patterns before running them on large strings in a task.'},{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Probe endpoints whose responses your event loop will handle.'}]} />

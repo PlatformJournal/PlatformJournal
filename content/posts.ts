@@ -1,3 +1,11 @@
+import RaftConsensus from './posts/how-raft-consensus-works.mdx';
+import JsEventLoop from './posts/how-javascript-event-loop-works.mdx';
+import HowGraphQLWorks from './posts/how-graphql-works.mdx';
+import K8sScheduling from './posts/how-kubernetes-scheduling-works.mdx';
+import ReinforcementLearning from './posts/how-reinforcement-learning-works.mdx';
+import ZeroKnowledgeProofs from './posts/how-zero-knowledge-proofs-work.mdx';
+import DbReplication from './posts/how-database-replication-works.mdx';
+import RegularExpressions from './posts/how-regular-expressions-work.mdx';
 import KafkaStreaming from './posts/how-kafka-event-streaming-works.mdx';
 import GarbageCollection from './posts/how-garbage-collection-works.mdx';
 import HowWebSocketsWork from './posts/how-websockets-work.mdx';
@@ -56,6 +64,62 @@ export type Post = {
 // with a local cover image in public/images/ and five verified tool links at
 // the end of the MDX (see components/ToolLinks.tsx).
 export const posts: Post[] = [
+  {
+    slug: 'how-raft-consensus-works', tags: ['Raft', 'Consensus', 'Distributed Systems', 'etcd'],
+    title: 'How Raft Consensus Works: Leaders, Logs and Majorities',
+    description: 'Elections, log replication, safety rules and membership changes: how Raft keeps replicas consistent through crashes and partitions.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 12, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-raft-consensus-works.jpg', popular: 91, Content: RaftConsensus,
+  },
+  {
+    slug: 'how-javascript-event-loop-works', tags: ['JavaScript', 'Event Loop', 'Async', 'Web Development'],
+    title: 'How the JavaScript Event Loop Actually Works',
+    description: 'Call stack, task and microtask queues, rendering and Node.js phases: why asynchronous JavaScript runs in the order it does.',
+    category: 'Programming', date: '2026-12-28', readTime: 10, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-javascript-event-loop-works.jpg', popular: 95, Content: JsEventLoop,
+  },
+  {
+    slug: 'how-graphql-works', tags: ['GraphQL', 'APIs', 'Web Development', 'Schema'],
+    title: 'How GraphQL Works: Schemas, Resolvers and Query Cost',
+    description: 'Client-shaped queries, typed schemas, DataLoader batching, authorisation and caching: what GraphQL fixes and what it makes your problem.',
+    category: 'Web Development', date: '2026-12-28', readTime: 10, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-graphql-works.jpg', popular: 93, Content: HowGraphQLWorks,
+  },
+  {
+    slug: 'how-kubernetes-scheduling-works', tags: ['Kubernetes', 'Scheduling', 'DevOps', 'Containers'],
+    title: 'How Kubernetes Scheduling Works: Filter, Score, Bind',
+    description: 'Requests, affinity, taints, topology spread and preemption: how the Kubernetes scheduler decides where every pod runs.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 10, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-kubernetes-scheduling-works.jpg', popular: 92, Content: K8sScheduling,
+  },
+  {
+    slug: 'how-reinforcement-learning-works', tags: ['AI', 'Reinforcement Learning', 'Machine Learning', 'Agents'],
+    title: 'How Reinforcement Learning Works: Agents, Rewards and Policies',
+    description: 'MDPs, Q-learning, policy gradients, exploration and reward hacking: how agents learn behaviour from trial and error.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 10, author: 'Alex Morgan',
+    authorInitials: 'AM', image: '/images/how-reinforcement-learning-works.jpg', popular: 94, Content: ReinforcementLearning,
+  },
+  {
+    slug: 'how-zero-knowledge-proofs-work', tags: ['Cryptography', 'Zero-Knowledge', 'Privacy', 'Security'],
+    title: 'How Zero-Knowledge Proofs Work: Prove It, Reveal Nothing',
+    description: 'Completeness, soundness, SNARKs and STARKs: how to prove a statement is true without revealing the secret behind it.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 10, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/how-zero-knowledge-proofs-work.jpg', popular: 92, Content: ZeroKnowledgeProofs,
+  },
+  {
+    slug: 'how-database-replication-works', tags: ['Databases', 'Replication', 'PostgreSQL', 'High Availability'],
+    title: 'How Database Replication Works: Lag, Failover and Consistency',
+    description: 'Synchronous versus asynchronous replication, stale reads, split-brain and conflict resolution: what copies of your data really guarantee.',
+    category: 'Data & Databases', date: '2026-12-28', readTime: 10, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-database-replication-works.jpg', popular: 90, Content: DbReplication,
+  },
+  {
+    slug: 'how-regular-expressions-work', tags: ['Regex', 'Programming', 'Parsing', 'Security'],
+    title: 'How Regular Expressions Work: Automata and Backtracking',
+    description: 'Finite automata, greedy quantifiers, ReDoS and Unicode traps: the formal language hiding inside every search box.',
+    category: 'Programming', date: '2026-12-28', readTime: 10, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/how-regular-expressions-work.jpg', popular: 89, Content: RegularExpressions,
+  },
   {
     slug: 'how-kafka-event-streaming-works', tags: ['Kafka', 'Event Streaming', 'Distributed Systems', 'Data Engineering'],
     title: 'How Kafka and Event Streaming Actually Work',
