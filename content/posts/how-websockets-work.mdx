@@ -1,0 +1,146 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+HTTP was designed for documents, not conversations. A client asks, a server answers, and the connection goes quiet until the client asks again. That is perfect for loading pages, but poor for chat, multiplayer games, or collaborative editing, where the server knows something new before the client has any reason to ask.
+
+WebSockets turn an ordinary HTTP connection into a persistent, two-way channel. After a short handshake, either side can send a message at any time with very little overhead. Standardised in RFC 6455 and supported by every modern browser, the protocol looks simple, but underneath sit framing rules, masking, heartbeats, and hard operational questions about scaling, authentication, backpressure, and reconnection.
+
+## From polling to a persistent connection
+
+Before WebSockets, developers faked server-initiated updates. Short polling asks every few seconds whether anything changed; most answers say nothing has, wasting bandwidth and battery, and updates arrive up to one interval late. Long polling holds the request open until the server has something to say, then the client immediately opens a new request. Latency improves, but every message still costs a full HTTP cycle with all its headers.
+
+Server-Sent Events, or SSE, stream one way: the server keeps one HTTP response open and writes text events into it, and the browser reconnects automatically. For dashboards and feeds where data flows only from server to client, SSE is often the simplest correct answer. WebSockets remove the one-way limit: one TCP connection, usually encrypted as wss, carries messages in both directions at once. The cost is state — a long-lived connection changes how you scale, deploy, and debug.
+
+## The opening handshake: an HTTP upgrade
+
+A WebSocket begins as an ordinary HTTP GET request, one of the protocol's smartest decisions. It uses ports 80 and 443, passes through existing infrastructure, and can carry the same cookies and headers as any request. The client sends Upgrade set to websocket, Connection set to Upgrade, Sec-WebSocket-Version 13, and Sec-WebSocket-Key, a random base64 value.
+
+That key is not a secret or authentication; it proves the server genuinely understands WebSockets. An accepting server replies 101, Switching Protocols, with Sec-WebSocket-Accept computed by concatenating the key with a fixed magic string from the specification, hashing with SHA-1, and encoding in base64. The client verifies it, and both sides stop speaking HTTP: the connection now carries frames. A declining server simply returns a normal HTTP error. The handshake can also negotiate a subprotocol through Sec-WebSocket-Protocol and extensions such as permessage-deflate compression, because afterwards there is no second chance to agree on rules.
+
+<Callout title="The handshake is the only HTTP part">
+Authentication, cookies, origin checks, and routing happen during the handshake, the last moment the connection looks like HTTP. Messages carry no headers, so who is connected must be captured at connect time.
+</Callout>
+
+## Frames, opcodes, and masking
+
+After the handshake, data travels in frames with a header as small as two bytes, so a short chat message crosses the wire with a handful of bytes of overhead instead of hundreds of bytes of HTTP headers. The first byte carries a FIN bit and an opcode. FIN marks the final fragment of a message, allowing large messages to be split and reassembled. Opcode 1 is text, which must be valid UTF-8; 2 is binary; 8, 9, and 10 are the control frames close, ping, and pong. Control frames are small, never fragmented, and may slip between fragments so housekeeping never waits behind bulk data.
+
+The second byte carries a mask bit and payload length. Lengths up to 125 fit in the header; 126 and 127 mean the real length follows in two or eight bytes. Every client frame must be masked: the payload is XORed with a random four-byte key sent in the header, and the server unmasks it. Servers must never mask, and should close connections sending unmasked frames.
+
+Masking is not encryption — the key travels with the frame. It protects intermediaries: a malicious page must not be able to make a browser emit crafted bytes that a naive proxy misreads as a new HTTP request, poisoning shared caches. Because the key is random and unknown to the script, the wire bytes cannot be shaped into a forged request. TLS provides actual privacy.
+
+## Full-duplex communication in practice
+
+The result is full-duplex: both sides send independently without taking turns. In the browser you create a WebSocket object, listen for open, message, close, and error events, and call send whenever you have something to say. Messages arrive as events, not return values.
+
+There is no built-in request and response pairing, so applications invent correlation, usually a JSON envelope with type, identifier, and data fields. One connection can then multiplex chat, typing indicators, presence, and acknowledgements. Binary formats such as Protocol Buffers cut size and parsing cost for games and telemetry, at the price of tooling and harder debugging. Ordering on one TCP connection is preserved, but a large message can delay small urgent ones behind it, so cap message sizes.
+
+## Heartbeats and dead connections
+
+A persistent connection raises a question: is it still alive? TCP can sit silent after a laptop lid closes or a phone changes networks, leaving a server believing vanished clients are present and a client sending into a void.
+
+Ping and pong answer this. Either side may send a ping; the receiver must reply with a pong carrying the same payload. Servers commonly ping every twenty to thirty seconds and terminate connections that miss a deadline. Browsers hide ping and pong from JavaScript, so browser apps implement their own heartbeat messages and reconnect when replies stop. Heartbeats also keep connections warm, since load balancers, proxies, and NAT devices close idle connections after timeouts from a minute to an hour.
+
+## WebSockets compared with the alternatives
+
+| Approach | Direction | Latency | Overhead | Reconnection | Best fit |
+| --- | --- | --- | --- | --- | --- |
+| Short polling | Client asks repeatedly | Up to one interval | High, mostly empty replies | Trivial | Rare updates |
+| Long polling | Server holds requests open | Low | Full HTTP cycle per message | Manual | Legacy environments |
+| Server-Sent Events | Server to client only | Low | Low, text events | Automatic in browsers | Feeds, dashboards |
+| WebSockets | Both directions at once | Very low | A few bytes per frame | Manual, you design it | Chat, games, collaboration |
+
+The cheapest protocol to operate is often the least stateful. If updates flow one way a few times a minute, SSE or polling may serve users just as well; WebSockets earn their complexity when both sides speak frequently.
+
+## Scaling beyond one server
+
+One server can hold many connections, since an idle socket costs little more than memory and a file descriptor. Trouble starts when one machine is not enough. Unlike stateless HTTP, a WebSocket is pinned to the process that accepted it: a message for a user on server A is useless if generated on server B and never forwarded.
+
+The standard fix is a publish and subscribe backplane. Each server publishes events to a broker such as Redis Pub/Sub, NATS, or Kafka, and subscribes to channels its clients care about. A message published anywhere reaches every server, and each delivers it only to local connections in that room. The broker becomes critical infrastructure deserving database-level care, while connection servers stay thin and disposable.
+
+Load balancers must support the upgrade handshake and long-lived connections, with idle timeouts longer than your heartbeat interval. Sticky sessions help when state lives in memory but create uneven load. Better to keep per-connection state minimal and reconstructable, so any server can accept any client.
+
+<Callout title="Deploys are disconnects">
+Every restart or deploy terminates live connections. Drain gracefully, tell clients to reconnect, close sockets in a staggered way, and make reconnection cheap — a thundering herd returning at once can overwhelm fresh servers.
+</Callout>
+
+## Authentication and security
+
+Always use wss in production; ws sends cookies and tokens in plain text. Authentication happens during the handshake. Cookies work naturally for same-site browser apps. For tokens, avoid long-lived credentials in the URL query string, because URLs end up in logs; short-lived connection tickets fetched over authenticated HTTPS are safer.
+
+Respect the Origin header. WebSockets are not governed by the same-origin policy as fetch is, so any website can try opening a connection from a visitor's browser, complete with that visitor's cookies. Authenticating by cookie without checking Origin creates cross-site WebSocket hijacking, the real-time cousin of cross-site request forgery. Validate Origin against an allowlist on every handshake. Also enforce message size limits, rate limits, and schema validation, and revoke subscriptions immediately when a user's permissions change.
+
+## Backpressure and slow consumers
+
+If a server produces messages faster than a client consumes them, unsent data accumulates in buffers. Without limits, one slow consumer can consume unbounded memory and harm every other connection. This is backpressure, and the protocol offers few built-in tools. The browser exposes bufferedAmount, bytes queued but unsent, so client code can pause or drop low-priority messages.
+
+On the server, cap each connection's outbound queue and decide beforehand what happens when it fills: drop the oldest messages, coalesce updates so only the latest state is sent, or disconnect and let the client resynchronise. A stock ticker can coalesce; chat cannot drop silently, so disconnecting and catching up from history is more honest. Buffering forever is never the answer.
+
+## Reconnection and message reliability
+
+Connections will drop — tunnels, elevators, deploys, balancer timeouts. Browsers do not reconnect automatically, so clients implement exponential backoff with random jitter, preventing thousands of clients returning at the same instant. Cap the delay, reset it after success, and stop on definitive rejections such as failed authentication.
+
+Harder is what was missed. WebSockets give no delivery guarantees, acknowledgements, or replay. If messages matter, add sequence numbers, have clients report the last sequence processed on reconnect, and replay the gap or refetch state over HTTP. Important sends need acknowledgements and idempotency keys, because a client disconnecting mid-send cannot know whether the message arrived. Designing this early beats retrofitting it after users lose messages.
+
+## A small JavaScript example
+
+This client uses a JSON envelope, a heartbeat, and reconnection with backoff. The server would validate origin and credentials during the handshake, then broadcast messages and answer heartbeats.
+
+```js
+let socket;
+let attempt = 0;
+let heartbeatTimer;
+
+function connect() {
+  socket = new WebSocket("wss://example.com/chat");
+
+  socket.addEventListener("open", () => {
+    attempt = 0;
+    socket.send(JSON.stringify({ type: "join", room: "general" }));
+    heartbeatTimer = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "heartbeat" }));
+      }
+    }, 25000);
+  });
+
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+    if (message.type === "chat") {
+      renderMessage(message.author, message.text);
+    }
+  });
+
+  socket.addEventListener("close", () => {
+    clearInterval(heartbeatTimer);
+    const delay = Math.min(30000, 1000 * 2 ** attempt);
+    attempt += 1;
+    setTimeout(connect, delay + Math.random() * 1000);
+  });
+}
+
+connect();
+```
+
+Much of the code concerns liveness and recovery, not sending. Libraries such as Socket.IO and SignalR provide that wrapper; using one is usually wise if you understand its guarantees.
+
+## Where WebSockets shine
+
+The classic use cases share a shape: frequent, small, bidirectional updates where delay is visible. Chat with typing indicators and presence. Multiplayer games, especially turn-based and moderately paced real-time play. Collaborative editors sending operations and cursor positions. Live dashboards, trading interfaces, and device control panels combining server push with client commands.
+
+Know when to decline: a contact form, hourly report, or one-way feed does not need a persistent socket. Use the boring tool until requirements demand the exciting one.
+
+## Key takeaways
+
+- A WebSocket starts as an HTTP Upgrade request; a 101 response switches it to a persistent, full-duplex frame protocol.
+- Frames carry text, binary, or control data with a few bytes of overhead, via opcodes for text, binary, close, ping, and pong.
+- Client masking protects intermediaries from forged requests, not secrecy; use wss over TLS for confidentiality.
+- Ping and pong heartbeats detect dead connections and stop balancers and NAT devices dropping idle sockets.
+- Polling wastes requests, long polling costs an HTTP cycle per message, and SSE streams one way; WebSockets fit frequent two-way traffic.
+- Scaling needs a pub/sub backplane and load balancers that tolerate long-lived connections; avoid relying on sticky sessions.
+- Authenticate during the handshake, validate Origin when cookies are involved, and enforce size and rate limits.
+- Cap per-connection queues and drop, coalesce, or disconnect slow consumers rather than buffering forever.
+- Add sequence numbers, acknowledgements, idempotency, and reconnection with backoff and jitter, since the protocol guarantees none of these.
+- Use WebSockets for chat, games, and collaboration; prefer simpler tools when updates are rare or one-way.
+
+<ToolLinks tools={[{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Test the HTTP endpoints and handshakes around your real-time features.'},{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Check whether a host and port are reachable when a socket will not connect.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format and validate the JSON envelopes your socket messages carry.'},{name:'HTTP Status Code Reference',url:'https://meridianparagon.com/http-status-code-reference',note:'Look up status codes such as 101 Switching Protocols from the upgrade handshake.'},{name:'JWT Decoder',url:'https://meridianparagon.com/jwt-decoder',note:'Inspect the claims inside tokens used to authenticate socket connections.'}]} />

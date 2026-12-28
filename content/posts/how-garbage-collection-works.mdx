@@ -1,0 +1,105 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every program that allocates memory faces the same question: when is it safe to take that memory back? In C, the programmer answers manually with free, and gets it wrong often enough that use-after-free and double-free bugs remain a leading source of security vulnerabilities. Garbage collection is the alternative bargain. The runtime tracks which objects your program can still reach, and automatically reclaims the rest. You give up precise control over when memory is released, and in exchange an entire class of bugs disappears. That bargain powers Java, Go, Python, JavaScript, C#, Kotlin, Ruby, and most modern languages — yet the collector is often treated as magic until the day it pauses your service for two hundred milliseconds and someone has to explain why.
+
+This article opens the box: how collectors decide what is garbage, the main algorithm families, why serious collectors are generational, how concurrent collection trades throughput for latency, and how the JVM, Go, V8, and Python each embody these ideas — plus tuning guidance and why managed programs can still leak.
+
+## Reachability: the definition of garbage
+
+A collector cannot know what your program intends to use again. It can only know what your program could possibly use again, and that distinction is the foundation of the whole field. An object is live if it is reachable: starting from a set of roots, following references from object to object, you can arrive at it. Roots are the references the runtime knows about directly — local variables on thread stacks, registers, static and global variables, and internal runtime structures such as class metadata and JNI handles. Everything reachable from those roots is kept. Everything else is garbage, even if unreachable objects reference each other in a cycle, because no path from a root means no code can ever name them again.
+
+This is safe — a reachable object is never collected, so dangling pointers cannot occur — but approximate: an object may be reachable yet semantically dead, held by a cache nobody reads. That gap is where leaks in managed languages live.
+
+
+<Callout title="Liveness is about reachability, not usefulness">
+A garbage collector proves an object cannot be reached; it never proves an object will be used. Code that keeps references alive longer than necessary — oversized caches, forgotten listeners, static collections that only grow — defeats the collector without violating any of its rules.
+</Callout>
+
+## Reference counting versus tracing
+
+There are two fundamentally different ways to find garbage. Reference counting attaches a counter to every object recording how many references point to it. Creating a reference increments the count; destroying one decrements it; when the count reaches zero the object is freed immediately, which in turn decrements the counts of objects it referenced. The appeal is obvious: reclamation is prompt and deterministic, work is spread evenly through execution, and there is no need to stop the program and scan the heap. Python's primary mechanism, Objective-C's ARC, and Rust's Rc and Arc types all use this idea.
+
+The problems are well known. Cycles are fatal: two objects referencing each other keep each other's counts above zero forever. Every assignment updates a counter, expensively so in multithreaded programs where updates must be atomic. And freeing a large graph can cascade into a long pause — the latency spike counting was meant to avoid.
+
+Tracing collectors take the opposite approach. Periodically, the collector starts from the roots and walks the object graph, marking everything it reaches. Whatever was not marked is garbage. Cycles pose no problem, and ordinary reference assignments cost nothing extra. The price is that collection happens in episodes: the collector must traverse live data, and traditionally the application threads — the mutators, in collector terminology — are stopped while it works. Almost every high-performance runtime uses tracing, sometimes combined with counting for prompt reclamation of acyclic data, as Python does when it pairs reference counting with a cyclic tracing collector to break reference cycles.
+
+| Property | Reference counting | Tracing |
+| --- | --- | --- |
+| When memory is freed | Immediately at count zero | In periodic collection cycles |
+| Reference cycles | Leak without extra machinery | Collected naturally |
+| Cost on each assignment | Counter update, often atomic | Usually none, or a small barrier |
+| Pause behaviour | Mostly smooth, occasional cascades | Episodic; pauses depend on design |
+| Examples | Python (primary), ARC, Rust Rc | JVM, Go, V8, .NET |
+
+## Mark-sweep, copying, and mark-compact
+
+Tracing collectors differ in what they do with the survivors. The original algorithm, mark-sweep, invented by John McCarthy for Lisp in 1960, marks reachable objects, then sweeps through the heap linking unmarked regions into a free list for future allocation. It is simple and does not move objects, but it fragments memory: after many cycles, free space is scattered in holes of varying sizes, so allocating a large object may fail even when total free memory is ample, and allocation itself becomes a search for a fitting hole.
+
+Copying collectors divide the heap into two semispaces and allocate in one of them. When it fills, live objects are copied to the other semispace, references are updated to the new locations, and the entire old semispace is abandoned at once. Allocation is just bumping a pointer — extremely fast — and survivors end up packed together with no fragmentation. Its work is proportional to live data, not heap size, so collecting mostly-dead space is cheap; the cost is that, classically, half the heap sits empty awaiting copies.
+
+Mark-compact collectors pack survivors without surrendering half the heap: live objects slide together, references are rewritten, and the rest becomes one free region. Modern collectors mix strategies by region — copy where objects are young and mostly dead, compact where they are old and mostly alive.
+
+The following sketch shows the essence of a mark-sweep cycle. Real collectors are far more elaborate, but the shape — mark from roots, reclaim the rest — never changes.
+
+```python
+def collect(heap, roots):
+    worklist = list(roots)
+    while worklist:
+        obj = worklist.pop()
+        if obj.marked:
+            continue
+        obj.marked = True
+        worklist.extend(obj.references())
+    for obj in heap:
+        if obj.marked:
+            obj.marked = False      # survive; clear for next cycle
+        else:
+            heap.free(obj)          # unreachable: reclaim
+```
+
+## The generational hypothesis
+
+The single most important empirical observation in garbage collection is that most objects die young. Temporary strings, iterators, request-scoped data structures, and intermediate results typically become garbage within milliseconds, while objects that survive a while tend to live for a long time. This is the generational hypothesis, and it suggests splitting the heap by age. New objects are allocated in a young generation, collected frequently with a copying collector that is fast precisely because almost everything there is dead. Objects that survive a few young collections are promoted to an old generation, collected rarely with mark-sweep or mark-compact, because scanning long-lived data on every cycle would be wasted work.
+
+Generational collection creates one problem: an old object may reference a young object, so a young collection that only scans roots would wrongly reclaim that young object. The solution is the remembered set — a record of old-to-young references — maintained by a write barrier, discussed next. With it, young collections stay small and frequent, pauses shrink to milliseconds, and the expensive full-heap collection becomes rare. V8's Scavenger for its young generation, the JVM's young collectors, and .NET's generation 0 and 1 all follow this blueprint.
+
+<Callout title="Why allocation can be nearly free">
+In a copying young generation, allocation is incrementing a pointer and checking a limit — a handful of instructions. The collector's copying cost is paid only for survivors, and most objects do not survive. This is why idiomatic Java or JavaScript code allocates freely in ways that would be reckless with manual memory management.
+</Callout>
+
+## Incremental and concurrent collection, and write barriers
+
+Stopping the world is simple but creates pauses, and pause length is what users feel: a frozen frame, a latency spike, a missed deadline. Two techniques soften this. Incremental collectors slice collection work into small steps interleaved with application execution, so no single pause is long. Concurrent collectors go further and run most marking on separate threads while the application continues. Both face the same hazard: while the collector is examining the graph, the mutator is changing it. An object already scanned might gain a reference to an unscanned object, and if the old reference path is then removed, the collector could reclaim a live object.
+
+Write barriers are the guard against this. A write barrier is a small piece of code executed on every reference store into the heap — when your program assigns a reference into an object's field or an array element. Depending on the collector, the barrier records the location for the remembered set, shades the newly referenced object grey so the marker will visit it, or logs the overwritten value so the collector can reconstruct the graph as it was. Barriers are the tax concurrent and generational collectors charge on ordinary code; good implementations keep them to a few instructions and a predictable branch, but they are why collector choice can affect overall throughput even between pauses.
+
+The trade-off is throughput versus latency. Stop-the-world collection does the least total work but concentrates it into pauses; concurrent collectors keep pauses tiny at the cost of extra CPU, barrier overhead, and floating garbage reclaimed only next cycle, so the heap needs headroom.
+
+## Collectors in the wild: JVM, Go, V8, Python
+
+The JVM offers a menu. G1, the default since Java 9, divides the heap into regions and collects the regions with the most garbage first — hence Garbage-First — aiming at a user-specified pause-time target. ZGC and Shenandoah pursue sub-millisecond pauses on heaps of many gigabytes or terabytes, using concurrent marking and relocation with load barriers and coloured pointers. The right choice depends on heap size and latency budget: G1 is a strong general default, ZGC suits large heaps with strict latency, and the simple Serial or Parallel collectors still win for small heaps and batch throughput.
+
+Go takes a different stance: one concurrent, non-generational, non-compacting mark-sweep collector, tuned for low latency with a pacing algorithm that targets a heap growth ratio controlled by GOGC, and a soft memory limit, GOMEMLIMIT, in newer versions. Go accepts some throughput cost and fragmentation risk in exchange for simplicity and consistently short pauses, helped by escape analysis that keeps many objects on the stack entirely.
+
+V8, in Chrome and Node.js, is generational: a copying Scavenger handles the young generation, while the old generation uses concurrent and incremental mark-compact — vital when pauses would freeze the single JavaScript thread.
+
+Python is the hybrid: reference counting frees most objects the instant their count hits zero — prompt cleanup code relies on — while a generational cyclic collector periodically breaks the reference cycles counting cannot.
+
+## Tuning, pauses, and leaks that still happen
+
+The inputs that matter are heap size, allocation rate, and live set size — the memory your program genuinely retains. If the live set nearly fills the heap, any collector runs constantly; no flag fixes a program that retains too much. Headroom above the live set is the cheapest performance available, because collection frequency falls as free space grows. Beyond that: measure with GC logs before tuning, reduce large short-lived allocations in hot paths, avoid finalizers, and bound every cache explicitly.
+
+And yes, garbage-collected programs leak. The leak is logical, not mechanical: objects remain reachable long after they are useful. Classic culprits include unbounded caches, static collections that accumulate entries, event listeners never unregistered, thread-local variables in pooled threads, and closures that capture large scopes. The diagnostic pattern is a sawtooth heap graph whose floor keeps rising after each full collection — the live set itself is growing. Heap dumps and dominator analysis, which show which objects retain the most memory through reference chains, are the tools that find the culprit.
+
+## Key takeaways
+
+- Garbage is defined by reachability from roots — stacks, registers, and globals — not by whether your program still needs an object.
+- Reference counting reclaims promptly but cannot handle cycles alone; tracing collectors handle cycles and charge nothing per assignment, but work in episodes.
+- Mark-sweep fragments, copying packs survivors at the cost of space, and mark-compact packs without surrendering half the heap.
+- The generational hypothesis — most objects die young — lets collectors focus frequent, cheap work where garbage concentrates.
+- Incremental and concurrent collectors trade throughput and CPU for shorter pauses, using write barriers to stay correct while the program mutates the graph.
+- G1 and ZGC on the JVM, Go's concurrent mark-sweep, V8's generational design, and Python's counting-plus-cycles hybrid all embody the same principles with different priorities.
+- Tuning starts with live set size and heap headroom, and leaks in managed languages are reachability bugs: references kept alive longer than intended.
+
+<ToolLinks tools={[{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format collector and runtime code samples for easier reading'}, {name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'Compare GC log excerpts or configuration changes side by side'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert heap sizes between megabytes, gigabytes, and bytes'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print runtime metrics and heap statistics exported as JSON'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Build patterns to extract pause times from garbage collection logs'}]} />

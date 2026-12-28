@@ -1,0 +1,109 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A diffusion model generates an image by starting from pure noise and removing that noise in many small, learned steps. The picture condenses gradually, like a shape emerging from fog: first broad regions of light and colour, then objects and layout, then edges and texture. The underlying idea comes from statistical physics. If you can describe exactly how real images dissolve into noise, you can learn to run that process backwards and turn noise into new images resembling the training data.
+
+This article follows the full pipeline: forward noising, reverse denoising, U-Net and transformer denoisers, latent diffusion with a variational autoencoder, text conditioning through CLIP or T5, classifier-free guidance, samplers such as DDIM, ControlNet and LoRA fine-tuning, evaluation, and limitations. It ends by comparing diffusion with GANs and autoregressive models.
+
+## The core idea: learn to undo destruction
+
+The distribution of plausible images is extraordinarily complicated, with structure from global composition down to individual hairs and reflections. Diffusion models avoid modelling it in one leap. They define an easy destruction process that corrupts an image with Gaussian noise until only static remains, then break generation into many small reversal steps, each answering a tractable question: given this slightly noisy image, which part is probably noise and which part is probably signal? This decomposition, introduced in modern form by Ho, Jain, and Abbeel in 2020 and building on score-based modelling by Song and Ermon, is why diffusion training is stable and sample quality is high.
+
+## The forward process: from image to noise
+
+The forward process is fixed, with no learned parameters. Starting from a real image, each timestep adds a little Gaussian noise according to a variance schedule, until after hundreds or thousands of steps the result is indistinguishable from pure noise. Because sums of Gaussians remain Gaussian, the noisy image at any timestep can be sampled directly from the original in closed form, as a weighted mixture of signal and fresh noise, without simulating intermediate steps. A coefficient called alpha-bar controls how much signal survives. Schedule design matters: linear schedules destroy information too quickly at high resolution, so cosine and signal-to-noise-ratio schedules preserve signal longer, and modern systems adjust schedules for image resolution.
+
+<Callout title="Why Gaussian noise is so convenient">
+Gaussian noise is chosen for its mathematics, not realism. It gives closed-form forward sampling, tractable training objectives, and a known starting distribution: sampling begins from exactly the distribution the forward process ends in.
+</Callout>
+
+## The reverse process: learning to denoise
+
+Generation runs backwards from pure noise, applying a learned reverse process until a clean image remains. Each step is modelled as a Gaussian whose mean comes from a neural network that usually predicts the noise that was added, rather than the clean image directly. From that prediction the system estimates the clean image and computes the mean of the slightly less noisy previous step. Training mirrors this: corrupt an image with known noise at a random timestep, then penalise the difference between predicted and actual noise. This objective is related to score matching, where the network estimates the gradient of the log density of noisy data, and alternatives such as v-prediction reparameterise the same target.
+
+The timestep input is essential. Removing slight noise from an almost clean image is detail restoration, while denoising near-static is composition, deciding what objects exist and where. One network handles both, conditioned on the timestep through an injected embedding, effectively containing a continuum of denoisers from global structure at high noise to texture at low noise.
+
+## The denoising network: U-Net and diffusion transformers
+
+Early models used a U-Net borrowed from segmentation: an encoder downsamples, a decoder upsamples, skip connections preserve high-resolution detail, and attention at low resolutions lets distant regions influence one another for global coherence. Newer systems such as Stable Diffusion 3 and FLUX use diffusion transformers, or DiTs, splitting the noisy latent into patch tokens processed by transformer blocks, with timestep and text conditioning modulating the blocks or attending jointly. Transformers scale predictably with compute and data but cost more at high resolution, so the choice is an engineering trade-off among quality, speed, and memory.
+
+## Latent diffusion and the variational autoencoder
+
+Diffusing in pixel space is wasteful, since a megapixel colour image holds millions of values, mostly imperceptible detail. Latent diffusion, popularised by Rombach and colleagues in 2022, compresses the image with a variational autoencoder, or VAE, into a latent typically eight times smaller in each dimension. Diffusion runs there, and the decoder converts only the final latent back to pixels. Compute falls dramatically and high-resolution generation fits on consumer hardware. The cost is a fidelity ceiling: detail the VAE cannot represent, such as small text, cannot be recovered by diffusion, so many apparent diffusion artefacts are really decoder limits.
+
+| Design choice | Pixel-space diffusion | Latent diffusion |
+| --- | --- | --- |
+| Working resolution | Full image resolution | Typically 8x smaller each dimension |
+| Compute per step | High, grows fast with resolution | Much lower |
+| Detail ceiling | Set by the diffusion model | Set by VAE reconstruction |
+| Typical use | Research, some high-end systems | Stable Diffusion, most products |
+| Failure mode | Slow sampling, memory pressure | Blurry text, decoder artefacts |
+
+## Text conditioning: CLIP, T5, and cross-attention
+
+Text-to-image systems condition denoising on a prompt encoded by a text model. Early Stable Diffusion used CLIP, trained contrastively to align images and text, giving strong visual semantics but weak handling of word order, counting, and negation. Newer systems use T5 or CLIP plus T5 for better compositional understanding. Inside a U-Net the prompt enters through cross-attention: image features provide queries, text embeddings provide keys and values, so each region attends to relevant words, sky above and dog where the dog forms. Transformers may attend jointly instead. Either way conditioning repeats at every step, and caption quality in training data strongly shapes what the model learns.
+
+## Classifier-free guidance: obedience versus diversity
+
+Sampling exactly from the learned conditional distribution often follows the prompt only loosely. Classifier-free guidance, from Ho and Salimans, fixes this without a separate classifier. Training sometimes drops the text condition, so one network learns both conditional and unconditional denoising. Sampling extrapolates away from the unconditional prediction toward the conditional one, with the guidance scale controlling strength. Near one, results are diverse but may drift off-prompt; higher values improve adherence and sharpness but cause oversaturation, distorted anatomy, and lost diversity. Guidance is a trade-off knob, not a quality dial, and distilled models often bake it in to avoid two evaluations per step.
+
+<Callout title="Guidance is extrapolation, not correction" tone="orange">
+Guidance never checks whether the image is correct. It amplifies the difference between prompted and unprompted predictions, strengthening the requested subject but also amplifying stereotypes and artefacts already present in the model.
+</Callout>
+
+## Samplers and steps: how many passes are enough
+
+The original reverse process needed about a thousand network evaluations per image. Samplers traverse the trajectory faster: DDIM uses a deterministic formulation that works in tens of steps, while DPM-Solver treats sampling as solving a differential equation with higher-order updates. Twenty to fifty steps usually capture most quality, and distillation methods such as consistency models produce usable images in one to four steps with some loss of diversity. Every method shares the same loop of predict, guide, step, and finally decode, which explains the familiar settings: steps integrate the trajectory, the seed fixes initial noise and composition, and guidance controls extrapolation.
+
+```python
+latent = sample_gaussian_noise(seed)
+text_embedding = encode_text(prompt)
+empty_embedding = encode_text("")
+
+for step in reversed(timesteps):
+    noise_cond = model(latent, step, text_embedding)
+    noise_uncond = model(latent, step, empty_embedding)
+    noise = noise_uncond + guidance_scale * (noise_cond - noise_uncond)
+    latent = sampler_update(latent, noise, step)
+
+image = vae_decode(latent)
+```
+
+| Sampler family | Typical steps | Character |
+| --- | --- | --- |
+| DDPM ancestral | Hundreds to 1000 | Faithful, slow, stochastic |
+| DDIM | 20 to 100 | Deterministic, editable trajectories |
+| DPM-Solver++ | 15 to 40 | Fast convergence, strong default |
+| Euler ancestral | 20 to 50 | Varied, sometimes softer detail |
+| Distilled or consistency | 1 to 8 | Near-instant, narrower diversity |
+
+## Control and fine-tuning: ControlNet and LoRA
+
+ControlNet adds spatial control through a trainable copy of part of the network that receives a depth map, edge map, pose skeleton, or segmentation mask, while base weights stay frozen and zero-initialised convolutions ensure training starts from base behaviour. It gives precise layout control at extra compute cost, with a separate model per condition type. LoRA instead freezes the base and learns small low-rank updates to selected layers, producing files of tens or hundreds of megabytes that teach a character, style, or product from modest data and can be stacked. Full fine-tuning and DreamBooth remain options when data and compute allow, each trading expressiveness against overfitting risk.
+
+## Evaluation: quality, alignment, and diversity
+
+No single correct output exists, so evaluation combines proxies. Frechet Inception Distance compares feature distributions of real and generated images, rewarding fidelity and diversity but ignoring prompt alignment and depending on sample count and preprocessing. CLIP-based scores measure image-text similarity yet reward superficial keyword matching. GenEval and T2I-CompBench test counting, spatial relations, and attribute binding, where models struggle. Human judgement remains the reference for aesthetics but is expensive and subjective, so responsible evaluation mixes distribution metrics, alignment benchmarks, preference studies, cost, and failure analysis across demographics. Winning one metric is not solving image generation.
+
+## Limitations: hallucination, copyright, and safety
+
+Diffusion models capture statistical regularities, not understanding, so they hallucinate plausible detail: extra fingers, merged objects, impossible reflections, and gibberish text with the texture of writing but no meaning. Counting and spatial reasoning stay unreliable because cross-attention enforces no discrete constraints. Training data raises copyright and consent questions still being litigated; models can memorise near-copies of duplicated training images and imitate living artists' styles. Prompt filtering, output classification, watermarking, and provenance standards such as C2PA help but can be bypassed or misfire, and web imagery's biases in occupation, beauty, and culture are reproduced and sometimes amplified by guidance.
+
+## Diffusion versus GANs and autoregressive models
+
+GANs train a generator against a discriminator and sample in one pass, producing sharp images quickly, but training is unstable, mode collapse cuts diversity, and scaling to text-conditioned generation proved hard. Autoregressive models generate discrete image tokens sequentially, like language models, unifying text and image modelling but paying sequential cost and a quantisation ceiling. Diffusion refines all positions in parallel across steps, with stable regression training and strong distribution coverage, paid for with iterative sampling. Hybrids combine autoregressive planning with diffusion rendering, and flow matching generalises diffusion with straighter paths and fewer steps. The shared lesson: generation gets easier when a hard distribution is decomposed into learnable steps.
+
+## Key takeaways
+
+- Diffusion reverses a fixed noising process, turning Gaussian noise into images through many small denoising steps.
+- Training is noise prediction at random timesteps, related to score matching, spanning structure formation to detail refinement.
+- U-Nets powered early systems; diffusion transformers scale the idea with patch tokens and joint conditioning.
+- Latent diffusion runs in VAE-compressed space, making high resolution practical under a reconstruction ceiling.
+- CLIP and T5 encoders with cross-attention let prompts steer the image spatially at every step.
+- Classifier-free guidance extrapolates toward the prompt, trading diversity and naturalness for adherence.
+- DDIM and DPM-Solver cut a thousand steps to tens; distillation reaches a few steps at some cost.
+- ControlNet adds spatial control and LoRA adds lightweight customisation on a frozen base.
+- Evaluation needs distribution metrics, alignment benchmarks, and human judgement together.
+- Hallucination, memorisation, copyright, and bias are structural concerns, while diffusion offers stability and coverage at the price of iterative sampling.
+
+<ToolLinks tools={[{name:'Image Compressor',url:'https://meridianparagon.com/image-compressor',note:'Compress generated images for faster web delivery without visible quality loss'}, {name:'SVG Optimizer',url:'https://meridianparagon.com/svg-optimizer',note:'Shrink vector graphics and icons before publishing them online'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Create realistic test data for image prompts, captions, and metadata'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out guidance, resolution, and compression percentage changes quickly'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Check noise schedules, exponents, and signal-to-noise calculations'}]} />

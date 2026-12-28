@@ -1,0 +1,111 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every large system eventually faces the same question: when something happens in one service, how do the others find out? A customer places an order. Billing must charge a card, warehousing must reserve stock, analytics must record the sale, and notifications must send a confirmation. The naive answer is a web of direct API calls, each service phoning every other, until one failure cascades everywhere and adding a new consumer means modifying the producer. Apache Kafka, originally built at LinkedIn, offers a different answer: services publish facts about what happened to a durable, shared log, and other services read those facts at their own pace.
+
+That idea, the append-only log as the centre of a system, decouples producers from consumers in time, speed, and number, lets every consumer replay history, and scales to millions of events per second. This article explains how Kafka works underneath, from partitions and replication to schemas, stream processing, and operational pitfalls.
+
+## The log: Kafka's one big idea
+
+Kafka is not really a messaging system. It is a distributed, replicated, append-only log. New records are added to the end, existing records are never modified, and each record is identified by its position, called an offset. Databases use write-ahead logs for crash recovery for the same reason: an ordered sequence of facts is easy to reason about, replicate, and replay.
+
+Kafka distributes that log across brokers and exposes it as a communication backbone. Producers append events; consumers read sequentially, remembering how far they have read. Because reading deletes nothing, many consumers can read the same stream independently, and a new consumer can start from the beginning of retained history. That replayability separates event streaming from messaging: a consumer bug is fixed by correcting the code and reprocessing.
+
+Performance follows from the design. Appending and sequential reading are what disks do best. Kafka leans on the page cache and zero-copy transfers, and batches and compresses records together, so per-message overhead largely disappears. The result is hundreds of megabytes per second per broker, with latency in the low milliseconds.
+
+## Topics and partitions
+
+Events are organised into topics, named streams such as orders, payments, or user-clicks. A topic is logical; physically it is split into partitions. Each partition is an independent, ordered log with one leader broker handling reads and writes and follower brokers holding copies. Partitioning is how Kafka scales: a topic with twelve partitions can be written and read in parallel by twelve producers and twelve consumers spread across the cluster.
+
+Partitioning also defines the ordering guarantee and its limits. Order is guaranteed within a partition, never across partitions. A producer may attach a key to each record, and Kafka hashes the key to choose the partition, so all records with the same key land together and are consumed in write order. Key choice is therefore a design decision. Keying orders by customer ID keeps one customer's events sequential while different customers process in parallel. Keying by a low-cardinality value such as country creates hot partitions that receive most traffic while others sit idle. Records with no key spread round-robin for maximum throughput but give up ordering entirely.
+
+<Callout title="Ordering is per partition, not per topic">
+If events must be processed in the order they occurred, express that order through the partition key. Two events in different partitions have no defined relative order, whatever their timestamps say. Design keys around the entity whose history must stay sequential.
+</Callout>
+
+Unlike a queue, where a consumed message disappears, Kafka retains records for a configured period, commonly seven days, whether or not anyone has read them. Log compaction instead keeps only the latest record per key indefinitely, turning a topic into a changelog from which a table or cache can be rebuilt by replay.
+
+## Producers: writing efficiently and safely
+
+Producers batch records destined for the same partition, optionally waiting a few milliseconds to accumulate a fuller batch. Batching plus compression is the main reason for Kafka's throughput, and tuning batch size and linger time trades a little latency for much better efficiency.
+
+Reliability is controlled by acknowledgements. With acks set to zero, the producer fires and forgets, accepting possible loss for speed. With acks set to one, the leader confirms the write, but the record can still vanish if that leader crashes before replicating. With acks set to all, the producer waits until every in-sync replica holds the record, making acknowledged data effectively impossible to lose under normal failure assumptions. Retries add a twist: if a producer retries after a timeout, the original request may have succeeded, creating a duplicate. The idempotent producer fixes this by giving each producer a unique ID and sequence numbers per partition, letting the broker deduplicate retried batches. Modern clients enable idempotence by default, and there is rarely a reason to disable it.
+
+```properties
+# Producer settings favouring durability without killing throughput
+acks=all
+enable.idempotence=true
+compression.type=lz4
+linger.ms=5
+batch.size=65536
+max.in.flight.requests.per.connection=5
+```
+
+## Consumers, consumer groups, and offsets
+
+Consumers pull rather than being pushed to. Each consumer polls for the next batch from its assigned partitions and processes at whatever speed it can sustain. Pull-based consumption gives natural backpressure: a slow consumer polls less often, and the log on disk absorbs the difference. There is no ballooning in-memory queue of undelivered messages, because the log itself is the buffer.
+
+Scaling uses consumer groups. Consumers sharing a group ID cooperate: each partition goes to exactly one consumer in the group, so adding consumers adds parallelism up to the partition count. A different group gets its own assignment and position, which is how billing, analytics, and notifications can all consume orders independently. When consumers join or leave, the group rebalances; cooperative rebalancing and static membership reduce disruption during deployments.
+
+Progress is tracked through offsets: each group commits, per partition, the offset of the next record to read. Commit before processing and a crash loses records; commit after processing and a crash reprocesses some. Most systems choose the second, at-least-once delivery, and make handlers idempotent, for example by upserting keyed by event ID. Consumer lag, the gap between the latest offset and the committed offset, is the key health metric, because it measures exactly how far behind real time you are.
+
+## Replication and the in-sync replica set
+
+Durability comes from replication. Each partition has a replication factor, typically three, meaning three brokers hold copies. The leader handles all reads and writes; followers continuously fetch from it. Followers that are caught up form the in-sync replica set, or ISR. A record is committed when every ISR member has it, and only committed records are visible to consumers. If the leader dies, a new leader is elected from the ISR, guaranteeing no committed record is lost.
+
+The subtle failure is a follower falling behind through a slow disk, a long garbage-collection pause, or network trouble. Kafka removes it from the ISR once it lags beyond a threshold, and with a sensible minimum ISR size, producers using acks=all are rejected rather than allowed to write data held by too few brokers. That rejection is a feature: it converts silent data-loss risk into a loud error. Historically Kafka used ZooKeeper for metadata and leader election; newer versions use KRaft, a built-in Raft-based consensus protocol, removing the external dependency and allowing far more partitions per cluster.
+
+<Callout title="Replication factor three, minimum ISR two" tone="orange">
+The standard production recipe is replication factor three, min.insync.replicas of two, and producers using acks=all. It survives losing any one broker with no data loss and no write downtime, and refuses writes rather than risking loss when a second broker is unavailable.
+</Callout>
+
+## Delivery semantics: exactly-once and transactions
+
+Distributed systems offer three classic guarantees. At-most-once may lose records but never duplicates them. At-least-once never loses records but may duplicate them. Exactly-once, the one everyone wants, means each record affects the output precisely once. Kafka implements a meaningful form of it through transactions.
+
+Transactions let a producer write to multiple partitions and commit consumer offsets atomically: everything becomes visible, or nothing does. Combined with idempotence, this enables the read-process-write pattern, where a processor consumes from one topic, computes, and produces to another, with no double-counting after a crash and restart. Consumers opt in by reading only committed records, skipping aborted writes. The caveat is scope: exactly-once holds within Kafka. Once processing touches an external database or API, you are coordinating two systems again, and the standard tools are idempotent writes, unique constraints, and the transactional outbox pattern, where events are written to a database table in the same transaction as the business change and relayed to Kafka afterwards.
+
+| Guarantee | What can go wrong | Typical use |
+| --- | --- | --- |
+| At-most-once | Records lost on failure | Metrics, telemetry, click data |
+| At-least-once | Records processed twice | Most business events, with idempotent handlers |
+| Exactly-once in Kafka | Duplicates prevented inside Kafka only | Stream processing, financial aggregation |
+
+## Schema registry and evolving events
+
+Events are contracts. Once a second team consumes your topic, the record shape is an API, and changing it carelessly breaks downstream systems at 3 a.m. Kafka stores opaque bytes, so the ecosystem adds a schema registry holding versioned Avro, Protobuf, or JSON Schema definitions and validating compatibility on registration. Backward compatibility means new consumers can read old data; forward compatibility means old consumers can read new data. Adding an optional field with a default is safe; removing a field or changing its type is not, and the registry rejects such changes before production.
+
+## Stream processing
+
+Storing events is half the story; computing over them continuously is the other. Frameworks such as Kafka Streams, ksqlDB, and Apache Flink treat topics as unbounded tables and express joins, aggregations, and windowed computations, such as orders per region in five-minute windows. Answers are maintained incrementally as events arrive, replacing nightly batch jobs with results seconds old. The hard parts are state management, late-arriving events, and the gap between event time and processing time.
+
+## Kafka versus traditional queues
+
+Does Kafka replace a queue such as RabbitMQ or Amazon SQS? They solve distinct problems. A queue distributes work: each message goes to one worker, is acknowledged, and is deleted, with rich routing and per-message retries. Kafka provides a shared, replayable history many readers can consume. For task queues with priorities and delays, a queue is simpler; for multiple consumers, replay, and per-key ordering, Kafka earns its cost. Many architectures use both.
+
+| Aspect | Kafka | Traditional queue |
+| --- | --- | --- |
+| Core model | Retained, replayable log | Message delivered then deleted |
+| Consumers | Many independent groups | Competing workers |
+| Ordering | Per partition | Limited or none at scale |
+| Replay | Yes, within retention | No |
+| Throughput | Very high, batched | Moderate, per-message overhead |
+
+## Operations and common pitfalls
+
+Running Kafka well means respecting a few realities. Partitions are the unit of parallelism: too few cap consumer scaling, too many inflate metadata and recovery time, and changing the count later breaks key-based ordering, so size topics deliberately. Disk is the product, since retention, replication, and throughput all consume it; a full broker disk is an outage, so alert on disk and ISR shrinkage. Monitor consumer lag per group, alerting on growth rate. Poison-pill records need a dead-letter topic and a skip policy decided in advance. Authentication, per-topic authorisation, encryption, and producer quotas are far easier on day one than retrofitted later.
+
+Kafka succeeds because a replicated, partitioned, append-only log is an excellent answer to a common problem: many systems reacting to the same facts, at different speeds, without being wired directly to each other. Understand the log, partition, offset, and ISR, and the rest of the ecosystem becomes tools on a foundation you can reason about.
+
+## Key takeaways
+
+- Kafka is a distributed, replicated, append-only log; replayability, not just messaging, is its defining feature.
+- Topics split into partitions for parallelism, and ordering holds only within a partition, so partition keys are a design decision.
+- Producers should use acks=all and idempotence; batching and compression deliver the throughput.
+- Consumer groups divide partitions among members, offsets track progress, and consumer lag is the key health metric.
+- Replication with an in-sync replica set survives broker loss without losing committed data; factor three with minimum ISR two is the standard recipe.
+- Exactly-once is real inside Kafka via transactions, but external systems still need idempotent writes and the transactional outbox pattern.
+- A schema registry turns event formats into governed contracts and blocks breaking changes before production.
+- Choose Kafka for shared, replayable streams and a queue for individual task distribution; many systems need both.
+
+<ToolLinks tools={[{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print and validate JSON event payloads before publishing them to a topic.'},{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert tabular exports into JSON records you can stream as events.'},{name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate realistic test events to load-test producers and consumers.'},{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Test the REST endpoints that publish to or consume from your event backbone.'},{name:'Cron Expression Generator',url:'https://meridianparagon.com/cron-expression-generator',note:'Build schedules for batch jobs that backfill or compact topics.'}]} />

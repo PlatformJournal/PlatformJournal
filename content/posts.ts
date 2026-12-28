@@ -1,3 +1,7 @@
+import KafkaStreaming from './posts/how-kafka-event-streaming-works.mdx';
+import GarbageCollection from './posts/how-garbage-collection-works.mdx';
+import HowWebSocketsWork from './posts/how-websockets-work.mdx';
+import DiffusionModels from './posts/how-diffusion-models-generate-images.mdx';
 import HowHttp2Http3 from './posts/how-http2-http3-work.mdx';
 import OAuth2Oidc from './posts/oauth2-openid-connect-explained.mdx';
 import OsScheduling from './posts/how-operating-systems-schedule-processes.mdx';
@@ -52,6 +56,34 @@ export type Post = {
 // with a local cover image in public/images/ and five verified tool links at
 // the end of the MDX (see components/ToolLinks.tsx).
 export const posts: Post[] = [
+  {
+    slug: 'how-kafka-event-streaming-works', tags: ['Kafka', 'Event Streaming', 'Distributed Systems', 'Data Engineering'],
+    title: 'How Kafka and Event Streaming Actually Work',
+    description: 'Partitions, offsets, consumer groups, replication and exactly-once semantics: how Kafka turns an append-only log into the backbone of real-time data systems.',
+    category: 'Data & Databases', date: '2026-12-28', readTime: 11, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-kafka-event-streaming-works.jpg', popular: 93, Content: KafkaStreaming,
+  },
+  {
+    slug: 'how-garbage-collection-works', tags: ['Garbage Collection', 'Memory Management', 'JVM', 'Programming Languages'],
+    title: 'How Garbage Collection Works: Tracing, Generations and Pauses',
+    description: 'Reachability, mark-sweep, copying collectors, write barriers and concurrent GC: how runtimes reclaim memory automatically, and why pauses still happen.',
+    category: 'Programming', date: '2026-12-28', readTime: 11, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/how-garbage-collection-works.jpg', popular: 90, Content: GarbageCollection,
+  },
+  {
+    slug: 'how-websockets-work', tags: ['WebSockets', 'Real-Time', 'Web Development', 'Networking'],
+    title: 'How WebSockets Work: Real-Time, Two-Way Web Communication',
+    description: 'The HTTP upgrade handshake, framing, heartbeats, scaling and security: how WebSockets power chat, games and live collaboration on the modern web.',
+    category: 'Web Development', date: '2026-12-28', readTime: 11, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-websockets-work.jpg', popular: 92, Content: HowWebSocketsWork,
+  },
+  {
+    slug: 'how-diffusion-models-generate-images', tags: ['AI', 'Diffusion Models', 'Image Generation', 'Deep Learning'],
+    title: 'How Diffusion Models Generate Images from Noise',
+    description: 'Forward noising, reverse denoising, latent space, text conditioning and guidance: the mathematics and engineering behind modern AI image generation.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 10, author: 'Alex Morgan',
+    authorInitials: 'AM', image: '/images/how-diffusion-models-generate-images.jpg', popular: 97, Content: DiffusionModels,
+  },
   {
     slug: 'how-http2-http3-work', tags: ['HTTP/2', 'HTTP/3', 'QUIC', 'Web Performance'],
     title: 'How HTTP/2 and HTTP/3 Changed the Web',
