@@ -1,0 +1,82 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Fine-tuning a 70-billion-parameter language model the traditional way means updating every weight, storing gradients and optimiser states several times larger than the model itself, and producing a full 140 GB copy for every task you adapt it to. LoRA — Low-Rank Adaptation, introduced by Hu and colleagues at Microsoft in 2021 — changed the economics completely. It freezes the pretrained model and trains only a pair of small matrices beside each targeted layer, often well under one percent of the parameters, yet matches full fine-tuning quality on most tasks. A task-specific adapter can be a few tens of megabytes, swapped in and out of the same base model in seconds.
+
+This article explains the maths that makes LoRA work, how it is trained and deployed, the hyperparameters that matter, and its important variants such as QLoRA. If you have wondered how people fine-tune large models on a single consumer GPU, this is the mechanism.
+
+## The observation: fine-tuning updates are low-rank
+
+When a pretrained model is adapted to a task, the change to each weight matrix, written as delta-W, turns out to have low intrinsic rank. In other words, although the matrix is huge — say 4096 by 4096 — the update lives in a much smaller subspace. The original LoRA paper drew on research showing that pretrained models have low intrinsic dimensionality: fine-tuning effectively moves within a low-dimensional space even when all parameters are allowed to change. If the update is approximately low-rank, it can be factorised into two thin matrices whose product approximates it well.
+
+Concretely, for a frozen weight matrix W of shape d by k, LoRA learns A of shape r by k and B of shape d by r, where the rank r is small — commonly 4 to 64. The adapted weight is W plus (alpha divided by r) times B times A. During training only A and B receive gradients. A is initialised with random Gaussian values and B with zeros, so the product starts at exactly zero and the model initially behaves identically to the pretrained one — a clean starting point that avoids shocking the network.
+
+```python
+# LoRA forward pass for one linear layer
+# W: frozen pretrained weight, shape (d, k)
+# A: trainable, shape (r, k);  B: trainable, shape (d, r)
+def lora_linear(x, W, A, B, alpha, r):
+    base = x @ W.T
+    update = (alpha / r) * (x @ A.T @ B.T)
+    return base + update
+```
+
+The parameter savings are striking. For a 4096 by 4096 matrix (16.8 million weights) with rank 16, A and B together hold about 131,000 parameters — under one percent. Across a whole model, LoRA typically trains 0.1 to 1 percent of parameters. Optimiser state shrinks proportionally: Adam keeps two moment buffers per trainable parameter, so freezing the base model eliminates the largest memory costs of training. Gradients for frozen weights are never stored either, though activations still are, which is why gradient checkpointing remains useful.
+
+<Callout title="Why low rank works">
+Pretraining already built the features. Fine-tuning mostly reweights and recombines existing capabilities — steering the model toward a format, style, or domain — rather than teaching it wholly new machinery. A low-rank update has enough capacity for that steering, which is why tiny adapters rival full fine-tuning.
+</Callout>
+
+## Which layers get adapters
+
+LoRA is usually applied to the attention projection matrices — query, key, value, and output — and often to the MLP projections as well. The original paper found that adapting query and value alone worked well; later practice, informed by QLoRA and many ablations, tends to adapt all linear layers for best quality, since the extra parameters are still cheap. Embeddings and the output head are usually left frozen unless the task introduces many new tokens, in which case training them (or adding them to the adapter) matters.
+
+## Training with LoRA
+
+Training looks like ordinary fine-tuning with most weights frozen. You prepare instruction or completion data, run forward and backward passes, and update only A and B. Because the trainable set is small, LoRA tolerates higher learning rates than full fine-tuning — around 1e-4 to 3e-4 is typical, versus 1e-5 to 2e-5 for full updates — and converges in a few epochs. Dropout on the LoRA path (often 0.05) regularises small datasets. The scaling factor alpha controls the magnitude of the update relative to the rank; a common convention sets alpha to twice the rank, and recent work (rsLoRA) argues for scaling by the square root of r instead, which stabilises behaviour across ranks.
+
+Rank selection is the central capacity knob. Rank 8 or 16 suffices for style, format, and narrow instruction tasks. Harder adaptations — new languages, heavy domain shift, complex reasoning formats — benefit from rank 32 to 128. Doubling rank doubles adapter size and slightly increases compute, but even rank 128 on a 7B model is only a few hundred megabytes. There is rarely a reason to be stingy, and under-ranked adapters are a common cause of disappointing results.
+
+## QLoRA: quantise the frozen base
+
+QLoRA, from Dettmers and colleagues in 2023, pushes memory down further by storing the frozen base model in 4-bit precision using the NF4 data type, designed for normally distributed weights, with double quantisation of the quantisation constants and paged optimisers to handle memory spikes. Gradients still flow through the dequantised weights into the LoRA adapters, which are trained in higher precision. The result: fine-tuning a 65B model on a single 48 GB GPU, and a 7B model comfortably on a 24 GB consumer card, with quality close to 16-bit LoRA. QLoRA is the reason open-model fine-tuning became a hobbyist activity rather than a datacentre one.
+
+## Deployment: merge, swap, or stack
+
+At inference time you have options. You can merge the adapter into the base weights — W plus scaled BA — producing an ordinary model with zero inference overhead. Or you can keep adapters separate and swap them per request, serving many fine-tuned variants from one base model in memory; systems like S-LoRA and Punica batch requests using different adapters efficiently. Adapters can also be stacked or interpolated: combining a style adapter with a domain adapter, or averaging adapters trained on different data, often works surprisingly well because they occupy low-dimensional subspaces that interfere little. This modularity is operationally valuable — versioning, A/B testing, and rolling back an adapter is trivial compared with redeploying a full model.
+
+| Approach | Trainable params | Checkpoint size (7B) | Inference overhead | Notes |
+| --- | --- | --- | --- | --- |
+| Full fine-tuning | 100 percent | About 14 GB | None | Maximum capacity, maximum cost |
+| LoRA rank 16 | About 0.2 percent | Tens of MB | None if merged | Default choice for most tasks |
+| QLoRA rank 16 | About 0.2 percent | Tens of MB | Small dequantisation cost | 4-bit base, single-GPU training |
+| Prompt/prefix tuning | Under 0.1 percent | Kilobytes | Uses context length | Weaker than LoRA generally |
+
+## LoRA beyond language models
+
+The technique is architecture-agnostic. LoRA adapters fine-tune Stable Diffusion and other image models — the community shares thousands of style and character adapters a few megabytes each. Vision transformers, speech models, and recommendation systems all use the same trick. Variants abound: DoRA decomposes weight updates into magnitude and direction for slightly better quality; AdaLoRA allocates rank where it matters most; LoHa and LoKr use different factorisations popular in image generation. The core idea — freeze the big model, learn a low-rank delta — has become a standard tool across machine learning.
+
+## Limitations and failure modes
+
+LoRA is not magic. If the task requires knowledge the base model lacks, an adapter cannot invent it; you need retrieval, continued pretraining, or a bigger base. Very high ranks approach full fine-tuning cost and lose the regularisation benefit, and on tiny datasets even LoRA overfits — a few hundred examples can memorise rather than generalise, so validation data matters. Merging adapters trained on a quantised base into full-precision weights can introduce small errors. And catastrophic forgetting is reduced, not eliminated: a aggressively trained adapter can still degrade general abilities while it is active, though removing it restores the base exactly, which full fine-tuning cannot promise.
+
+Data quality dominates everything. A few thousand clean, well-formatted examples routinely beat a hundred thousand noisy ones, and most failed fine-tunes trace back to inconsistent formatting, duplicated examples, or training on outputs the base model could never plausibly produce. LoRA makes the mechanics cheap; it does not make the dataset design optional.
+
+## A practical recipe
+
+For a typical instruction-tuning job on a 7B to 13B open model: quantise the base to 4-bit if memory is tight, target all linear layers, use rank 32 with alpha 64, learning rate 2e-4 with cosine decay, two to three epochs, sequence length matched to your data, and gradient checkpointing on. Evaluate on held-out prompts against the base model before merging. That recipe, run on one GPU for an afternoon, produces adapters that a few years ago would have required a training cluster.
+
+## Evaluating whether it worked
+
+Because adapters are so cheap to produce, the bottleneck moves to evaluation. Hold out a test set that never appears in training and compare base model, adapter, and merged model on the same prompts, checking not only task accuracy but also general capability — a short benchmark or a set of sanity prompts catches adapters that learned the format by forgetting how to answer anything else. Watch training loss for the classic overfitting signature: still falling on training data while validation quality stalls or reverses, usually after the second or third epoch on small datasets. If quality is poor, the fix is almost never a higher rank first; it is cleaner data, consistent formatting between training and inference prompts, and a learning rate that is neither so low that nothing moves nor so high that the adapter destabilises the frozen features it steers. Treat the adapter as a small, disposable experiment: train several variants, measure, keep the best, delete the rest. That disposability is precisely the workflow LoRA was designed to enable.
+
+## Key takeaways
+
+- LoRA freezes the pretrained weights and learns a low-rank update factorised as B times A, training often under one percent of parameters.
+- It works because fine-tuning updates have low intrinsic rank: adaptation mostly steers existing capabilities.
+- Zero-initialising B makes training start exactly at the pretrained model; alpha over r scales the update.
+- QLoRA quantises the frozen base to 4-bit, enabling large-model fine-tuning on a single GPU.
+- Adapters can be merged for zero overhead, swapped per request, stacked, and versioned independently of the base model.
+- Rank controls capacity; data quality controls everything else. LoRA cannot add knowledge the base model does not have.
+
+<ToolLinks tools={[{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format training configuration and adapter config JSON files.'},{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Estimate model, adapter, and optimiser memory in gigabytes.'},{name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Compute what fraction of parameters your adapter trains.'},{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Test your fine-tuned model endpoint with sample prompts.'},{name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode small adapter metadata or payloads for transport.'}]} />

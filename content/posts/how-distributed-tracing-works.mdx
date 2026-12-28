@@ -1,0 +1,98 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A user clicks checkout and waits four seconds. Your logs say the checkout service responded in 3,900 milliseconds. They do not say why. Was it the payments call, the fraud check, a database query, a queue, a retry, or a garbage collection pause in a service three hops away that your team does not even own? In a monolith, a profiler answers this. In a system of fifty services, each with its own logs and dashboards, the answer is scattered across fifty places with no common thread to pull.
+
+Distributed tracing is that thread. It follows a single request as it crosses services, recording each unit of work as a timed span, linking parent and child spans into one trace, and presenting the result as a waterfall diagram where the slow part is usually obvious at a glance. Born at Google with the Dapper paper in 2010 and now standardised around OpenTelemetry, tracing is the third pillar of observability alongside metrics and logs — and the one that answers the question the other two cannot: where did this specific request spend its time?
+
+## Traces, spans, and the waterfall
+
+A trace represents one end-to-end operation: one HTTP request, one message processed, one scheduled job run. A span represents one timed unit of work inside it: handling the request, querying the database, calling another service, rendering a template. Each span has a name, start and end timestamps, a status, attributes — key-value pairs such as the HTTP route, status code, or database statement — and optionally events, which are timestamped notes inside the span, and links to other spans.
+
+Spans form a tree. The root span is the entry point; every operation it triggers becomes a child, and their operations become grandchildren. Rendered as a waterfall, each span is a horizontal bar positioned by start time and stretched by duration, indented by depth. A four-second checkout might show 200 milliseconds of local work, a payments call taking 3,400 milliseconds, and inside that call a database query taking 3,300. The mystery collapses into one query, in one service, with the exact statement attached as an attribute. That moment — from guessing to pointing — is the entire value proposition.
+
+## Context propagation: how the thread survives
+
+For spans in different processes to join one trace, context must travel with the request. When service A calls service B, A injects trace context into the outgoing headers; B extracts it and creates its server span as a child of A's client span. The W3C Trace Context standard defines the format, so vendors interoperate: a traceparent header carries a version, the 128-bit trace identifier shared by every span in the trace, the parent span identifier, and flags including whether the trace is sampled. A companion tracestate header carries vendor-specific extras.
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+```
+
+The same idea applies beyond HTTP. Message queues carry context in message headers, so a consumer processing an event minutes later can link its span to the producer's trace — often as a span link rather than a parent, because asynchronous batching breaks the strict tree. gRPC metadata, database comments, and even log lines can carry the trace identifier, which is how you pivot from a trace to the exact logs emitted while handling that request.
+
+Propagation is also where tracing breaks in practice. A service that does not forward headers severs the trace into fragments. A proxy that strips unknown headers does the same. Clock skew between machines makes child spans appear to start before their parents, which backends correct approximately but never perfectly. Tracing quality is therefore a property of the whole system, and one uninstrumented hop can hide exactly the latency you are hunting.
+
+<Callout title="The trace ID is the join key">
+Metrics tell you something is slow, logs tell you what one service said, and the trace identifier joins them. Put trace and span IDs into structured logs, and every slow trace becomes a doorway to the precise log lines for that request.
+</Callout>
+
+## Instrumentation: automatic first, manual where it matters
+
+Nobody hand-writes spans for every function. OpenTelemetry, the vendor-neutral standard formed by merging OpenTracing and OpenCensus, provides libraries for every major language plus auto-instrumentation agents that wrap HTTP frameworks, database drivers, cache clients, and message queues without code changes. Install the agent, configure an exporter, and traces appear.
+
+Manual instrumentation then adds the spans only your code understands: the fraud scoring step, the pricing calculation, the fan-out to twelve downstream calls. Good span names are low-cardinality — a route pattern such as GET /orders/:id rather than the raw URL with the identifier inside — while the identifier itself goes in an attribute. Attributes are where cardinality discipline matters most: identifiers, user IDs, and order numbers are searchable gold in traces, unlike metrics where they would explode storage, but unbounded values such as full request bodies bloat every span and can leak personal data into your observability platform.
+
+## The pipeline: collectors, sampling, and storage
+
+Spans do not usually go straight from application to storage. They flow to a collector — typically the OpenTelemetry Collector running as a sidecar or a shared service — which batches, retries, enriches, redacts, and routes them to a backend such as Jaeger, Tempo, Zipkin, or a commercial platform. Decoupling through a collector means applications speak one protocol, OTLP, and the destination can change without redeploying every service.
+
+Volume forces sampling. A busy system generates far more spans than anyone can store or pay for, so you keep a fraction. Head-based sampling decides at the start of the trace, usually probabilistically: keep one percent of traces, decided consistently via the sampled flag so all services agree. It is cheap and simple, and it reliably discards the one interesting trace in a thousand. Tail-based sampling buffers complete traces in the collector and decides after seeing the outcome: keep every trace with an error, every trace slower than two seconds, and a small percentage of the boring remainder. It costs memory and complexity in the collector, and it is dramatically better at keeping the traces you will actually open during an incident.
+
+Rate limiting and adaptive sampling protect the pipeline itself. Observability that collapses under the same traffic spike that caused the outage is worse than useless, because it consumes resources while returning nothing.
+
+## Tracing, metrics, and logs compared
+
+| Signal | Question it answers | Shape | Typical retention | Weakness |
+| --- | --- | --- | --- | --- |
+| Metrics | Is the system healthy, and trending which way? | Aggregated numbers over time | Months to years | No per-request detail |
+| Logs | What exactly did this process say? | Timestamped text or structured records | Days to weeks | No built-in cross-service view |
+| Traces | Where did this request spend its time? | Tree of timed spans | Days to weeks | Sampling can drop the interesting case |
+
+The pillars reinforce each other. Metrics fire the alert: checkout latency doubled. Exemplars — trace identifiers attached to metric data points — jump from the graph to a representative slow trace. The waterfall localises the fault to one span. Logs filtered by that trace identifier explain what the service was doing. Each hop replaces a meeting with a click.
+
+## What good tracing reveals
+
+Beyond latency, traces expose structural truths. Fan-out patterns show a service making forty sequential calls that could run in parallel, or an N-plus-one query pattern visible as a comb of identical database spans. Retry storms appear as repeated child spans hammering a struggling dependency. Queueing delay shows as a gap between a producer span ending and a consumer span beginning. Dependency graphs derived from traces stay current automatically, unlike architecture diagrams, which begin rotting the day they are drawn.
+
+Traces also discipline design. When every call is visible, chatty interfaces and oversized payloads stop being abstract concerns. Teams start budgeting latency per hop the way they budget money, because the waterfall shows exactly who spent it.
+
+## Pitfalls and honest limits
+
+Tracing is not free. Instrumentation adds CPU and memory overhead, usually small but measurable on hot paths. Span attributes can leak secrets or personal data if developers attach request bodies carelessly; redaction in the collector is a safety net, not a substitute for care. Sampling means absence of a trace proves nothing. Clock skew distorts waterfalls across machines, especially for very short spans. And a trace only shows instrumented work: time spent in an uninstrumented library, a kernel queue, or a third-party API with no propagation appears as an unexplained gap inside a span, which is itself a clue, but a clue you must interpret.
+
+There is also an organisational limit. Tracing pays off when teams share conventions — span naming, attribute keys from OpenTelemetry semantic conventions, error recording — so a trace crossing five teams reads as one story. Without conventions, you get five dialects in one waterfall.
+
+## A minimal manual span
+
+Auto-instrumentation covers the edges; a manual span around business logic looks like this in pseudocode:
+
+```text
+tracer = get_tracer("checkout")
+
+with tracer.start_as_current_span("price_order") as span:
+    span.set_attribute("order.items", len(items))
+    total = calculate_total(items)
+    span.set_attribute("order.total_cents", total)
+    if total exceeds limit:
+        span.set_status(ERROR, "order above limit")
+```
+
+The current span becomes the parent of anything called inside the block, including downstream service calls, because context propagation reads it automatically. That implicit parenting is convenient and occasionally surprising in concurrent code, where context must be passed explicitly across threads or tasks depending on the language.
+
+## Getting started without boiling the ocean
+
+Start at the edges: instrument the entry-point service and its immediate dependencies with auto-instrumentation, propagate context everywhere, and confirm complete traces appear for real traffic. Add tail-based sampling early enough that errors and slow traces survive. Put trace identifiers into logs from day one; retrofitting log correlation later is painful. Then expand service by service, adding manual spans around the operations your on-call actually asks about. The goal is not maximal spans. It is answering, within a minute of an alert, the question: which hop, which query, which dependency — and having the evidence on one screen.
+
+## Key takeaways
+
+- A trace follows one request across services; spans are its timed units of work, arranged as a tree and read as a waterfall.
+- W3C Trace Context headers propagate trace and parent span identifiers so separate processes join into one trace.
+- OpenTelemetry standardises instrumentation and the OTLP pipeline; collectors batch, redact, sample, and route spans to backends.
+- Auto-instrumentation covers frameworks and clients; manual spans capture the business operations only your code understands.
+- Head-based sampling is cheap but drops interesting traces; tail-based sampling keeps errors and slow traces deliberately.
+- Metrics alert, traces localise, and logs explain — trace identifiers in logs and exemplars join the three.
+- Traces reveal fan-out, N-plus-one queries, retry storms, and queueing gaps, and keep dependency graphs honest.
+- Mind overhead, attribute cardinality, personal data in spans, clock skew, and the gaps left by uninstrumented hops.
+
+<ToolLinks tools={[{name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Convert span start and end timestamps when comparing services.'},{name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Generate identifiers for requests, jobs and correlation experiments.'},{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Check whether a downstream service port is reachable during an incident.'},{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Send test requests and watch the traces they produce end to end.'},{name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out sampling rates and error percentages from trace volumes.'}]} />

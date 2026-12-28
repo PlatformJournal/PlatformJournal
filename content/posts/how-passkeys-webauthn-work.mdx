@@ -1,0 +1,104 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Passwords fail in ways that have nothing to do with how clever yours is. People reuse them, so one breached site unlocks fifty others. Phishing pages harvest them with pixel-perfect login forms. Servers store them badly, and databases of hashed passwords leak and get cracked offline at industrial scale. Even the fixes — password managers, SMS codes, authenticator apps — still revolve around a shared secret that can be copied, typed into the wrong place, or intercepted.
+
+Passkeys are the industry's attempt to remove the shared secret entirely. A passkey is a cryptographic key pair created for one website or app: the private key stays on your device, protected by your fingerprint, face, or PIN, and the server stores only the public key. Logging in means signing a fresh challenge, not revealing a secret. Apple, Google, and Microsoft all ship passkeys, the underlying standard is called WebAuthn, and understanding it means understanding public-key cryptography applied to the humble login form — including what it fixes, what it does not, and why the user experience finally feels like magic instead of homework.
+
+## The core idea: prove possession, reveal nothing
+
+Public-key cryptography uses two mathematically linked keys. The private key signs data; the public key verifies signatures but cannot create them. If a server stores only your public key, a database breach gives attackers nothing they can log in with — there is no password hash to crack, because the secret never left your device.
+
+WebAuthn, short for Web Authentication, is the W3C standard that exposes this to websites through a browser API. It builds on FIDO2, the alliance specifications that also cover hardware security keys. A passkey is the consumer-friendly name for a discoverable WebAuthn credential that syncs through your platform account — iCloud Keychain, Google Password Manager, or a third-party manager — so it is available on your other devices too. The cryptography is identical whether the key lives in a phone's secure hardware, a laptop's TPM, or a USB security key you tap.
+
+Three properties fall out of the design. First, phishing resistance: the credential is bound to the exact origin — the domain — it was created for, and the browser enforces that binding. A lookalike site on a different domain simply cannot ask your device to sign for the real one. Second, uniqueness: every site gets its own key pair, so there is nothing to reuse and nothing to correlate across sites. Third, no shared secret: the server's database is no longer a treasure chest worth stealing for credential attacks.
+
+## Registration: creating a credential
+
+Registration happens once, ideally while the user is already signed in by some existing method. The server generates a random challenge and sends creation options to the browser: the relying party identifier, which is effectively the domain; a user handle, an opaque identifier for the account; the algorithms it accepts, typically ES256 and RS256; and preferences such as whether user verification — biometrics or PIN — is required.
+
+The browser asks the authenticator — the phone, laptop, or security key — to create a new key pair scoped to that relying party. The user approves with a fingerprint or face scan, which never leaves the device; biometrics unlock the key locally, they are not sent to the server. The authenticator returns the public key, a credential identifier, and an attestation statement that can prove what kind of authenticator created the key, though most consumer sites accept any authenticator and skip strict attestation checks.
+
+The server stores the credential identifier and public key against the account. That is the entire credential database: public keys, safe to leak. A user can register several passkeys — phone, laptop, hardware key — and losing one does not lock the account.
+
+## Authentication: signing a challenge
+
+Login reverses the flow. The server sends a fresh random challenge. The browser finds credentials for this relying party, the user picks an account and verifies with biometrics or PIN, and the authenticator signs data that includes the challenge and the origin. The server checks the signature against the stored public key, confirms the challenge matches the one it issued and has not expired, and verifies the origin and relying party hash inside the signed data.
+
+Because the challenge is random and single-use, a captured signature cannot be replayed. Because the origin is inside the signed data and enforced by the browser, a phishing site cannot relay the ceremony to the real site — the signature it obtains, if any, is for the wrong domain and the real server rejects it. This is the property passwords and one-time codes fundamentally lack: a code typed into a fake page works fine when the attacker relays it within its validity window, which is exactly how modern phishing kits defeat SMS and app-based two-factor authentication.
+
+Discoverable credentials enable the smoothest flow: the site does not even need a username first. The browser offers the passkeys it holds for that domain, the user taps, verifies, and is in. Conditional UI goes further, surfacing passkeys in the autofill dropdown of the username field, so login feels like the password manager experience people already know — except there is no password.
+
+<Callout title="Biometrics never leave the device">
+Your fingerprint or face is not sent to the website and is not the credential. It only unlocks the private key locally. The server sees a signature made by a key it already trusts, which is why a server breach cannot leak your biometrics.
+</Callout>
+
+## What the authenticator actually does
+
+Under the hood, the signed payload combines two structures. The client data JSON records the ceremony type, the challenge, and the origin, assembled by the browser. The authenticator data contains a hash of the relying party identifier, flags indicating whether the user was present and verified, a signature counter, and during registration the new public key. The authenticator signs over the concatenation, and the server verifies each piece.
+
+The signature counter was designed to detect cloned authenticators: if the counter ever goes backwards, the key may have been copied. Synced passkeys complicate this, because the same credential legitimately exists on several devices, so platforms often report a counter of zero and servers should not treat that as an attack for synced credentials. Backup eligibility and state flags tell the server whether a credential is synced or device-bound, which helps risk decisions: a synced passkey on a consumer account is normal, while a bank might prefer device-bound keys for high-value actions.
+
+User presence and user verification are separate flags for a reason. Presence means someone touched the authenticator; verification means they proved identity with biometrics or PIN. A hardware key tap gives presence, which may suffice as a second factor, while a passkey login that replaces the password should require verification, making it genuinely two factors in one gesture: possession of the device plus the biometric or PIN that unlocks it.
+
+## Passkeys compared with older methods
+
+| Method | Phishing resistant | Server breach impact | User friction | Notes |
+| --- | --- | --- | --- | --- |
+| Password alone | No | Hashes crackable offline | High, reuse is rampant | The baseline failure mode |
+| Password plus SMS code | No | Password hashes still leak | Medium | SIM swap and relay attacks |
+| Password plus authenticator app | No | Shared TOTP secrets leak | Medium | Codes can be phished in real time |
+| Hardware security key | Yes | Public keys only | Medium, carry a key | Strongest, device-bound |
+| Synced passkey | Yes | Public keys only | Low, biometric tap | Syncs via platform account |
+
+The table shows why passkeys are a step change rather than an increment: they are the first mass-market option that is simultaneously phishing resistant, breach resistant, and easier than what it replaces.
+
+## A sketch of the browser API
+
+Developers call two functions. Registration uses navigator.credentials.create, login uses navigator.credentials.get, both with options supplied by the server. A simplified login looks like this:
+
+```js
+const options = await fetch("/webauthn/login/options", {
+  method: "POST",
+}).then((r) => r.json());
+
+options.challenge = base64UrlToBuffer(options.challenge);
+
+const credential = await navigator.credentials.get({
+  publicKey: options,
+});
+
+await fetch("/webauthn/login/verify", {
+  method: "POST",
+  body: JSON.stringify(serializeCredential(credential)),
+});
+```
+
+In practice nobody hand-rolls the encoding and verification. Mature server libraries exist for every major language, and they handle challenge generation, attestation formats, signature verification, and the many small validation steps where security bugs hide. The golden rules: generate challenges with a cryptographic random source, store them server-side with a short expiry, verify origin and relying party on every ceremony, and never accept a credential identifier you did not register for that account.
+
+## Sync, recovery, and the honest trade-offs
+
+Synced passkeys trade a little theoretical purity for enormous usability. The private key is encrypted and synced through the user's platform account, protected by that account's own security. If someone compromises the Apple or Google account and its recovery process, passkeys could follow — which is why platform account security and recovery deserve the same seriousness as the passkeys themselves. Device-bound credentials on hardware keys avoid sync entirely and remain the choice for administrators, journalists, and anyone whose threat model includes targeted account takeover.
+
+Recovery is the hard product problem. If a user loses every device, how do they get back in? Sites still need fallback paths — email links, recovery codes, support verification — and every fallback is a potential downgrade attack if it is weaker than the passkey it replaces. Good implementations let users register multiple passkeys, encourage a second device or hardware key, notify users when credentials are added, and make account recovery deliberately slow and visible rather than instant and silent.
+
+There are also platform realities. Cross-device sign-in uses a QR code plus a Bluetooth proximity check, so a phone can authenticate a login on a borrowed computer without the key ever leaving the phone. Enterprises may restrict sync, require attestation, or manage passkeys through identity providers. And passkeys authenticate; they do not authorise. Sessions still need sensible lifetimes, and sensitive actions still deserve step-up verification.
+
+## Rolling out passkeys well
+
+Adoption works best as an upgrade path, not a cliff. Offer passkey creation after a successful password login, explain it in one sentence, and let users skip without punishment. Support conditional UI so returning users see the passkey option in autofill. Keep passwords working during transition, but measure: sites that deploy passkeys consistently report higher login success rates and fewer resets, because there is nothing to forget or mistype.
+
+Design the credential management page carefully. Users should see their passkeys, when each was created and last used, rename or delete them, and understand that deleting a passkey on the site does not delete it from their device, and vice versa. Notify on new credential registration through an existing channel. These details decide whether passkeys feel trustworthy or mysterious.
+
+## Key takeaways
+
+- A passkey is a per-site public-key credential: the private key stays on your device, the server stores only the public key.
+- WebAuthn is the W3C browser standard; FIDO2 is the broader alliance specification covering hardware keys too.
+- Login signs a fresh random challenge, so there is no shared secret to phish, reuse, replay, or crack after a breach.
+- Credentials are bound to the exact domain, and the browser enforces it, which defeats lookalike phishing sites.
+- Biometrics unlock the key locally and never leave the device; user verification plus possession gives two factors in one gesture.
+- Synced passkeys favour usability across devices; device-bound hardware keys suit higher-risk accounts.
+- Recovery paths must not quietly downgrade security; multiple passkeys, notifications, and slow visible recovery matter.
+- Use vetted server libraries, short-lived single-use challenges, and strict origin and relying party checks on every ceremony.
+
+<ToolLinks tools={[{name:'Password Generator',url:'https://meridianparagon.com/password-generator',note:'Generate strong fallback passwords while accounts transition to passkeys.'},{name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode and decode the base64url values WebAuthn ceremonies exchange.'},{name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Explore randomness concepts behind challenges and credential identifiers.'},{name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Create opaque user handles and credential record identifiers.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Inspect client data JSON and ceremony options while debugging.'}]} />

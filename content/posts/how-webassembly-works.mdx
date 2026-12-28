@@ -1,0 +1,104 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Figma runs a full design engine in a browser tab. Photoshop on the web edits large images without an install. Google Earth renders a planet in real time, and games compiled from C++ run at frame rates that would have been unthinkable for JavaScript a decade ago. None of this happened because JavaScript suddenly became a systems language. It happened because the web gained a second language: WebAssembly, usually shortened to Wasm.
+
+WebAssembly is a compact binary instruction format that browsers — and increasingly servers, edge platforms, and embedded runtimes — can execute at close to native speed. It is not a programming language you write by hand. It is a compilation target: you write Rust, C, C++, Go, or another language, compile it to a .wasm module, and the browser runs that module inside the same sandbox that protects every web page. Understanding Wasm means understanding why JavaScript was not enough, what the binary format actually contains, how the sandbox stays safe while running fast, and where the boundary between Wasm and JavaScript still costs you.
+
+## Why JavaScript was not enough
+
+JavaScript engines are remarkable. Modern just-in-time compilers, or JITs, profile running code, speculate about types, and generate optimised machine code on the fly. For typical application logic — DOM manipulation, event handling, business rules — this is plenty fast.
+
+The problem is predictability and ceiling. JavaScript is dynamically typed, so the engine must constantly guard its assumptions; when an assumption breaks, optimised code is thrown away and execution falls back to slower paths. Numbers are double-precision floats by default, which makes integer-heavy work such as image codecs, cryptography, physics, and compression awkward. Garbage collection can pause execution at inconvenient moments. And there was no good way to bring decades of existing C and C++ code — game engines, CAD kernels, audio processors — to the web without rewriting it.
+
+Earlier attempts filled the gap imperfectly. Browser plugins such as Flash and Java applets were insecure and eventually removed. asm.js, a strict subset of JavaScript that engines could optimise aggressively, proved that compiled code could run fast in the browser, but it was still parsing large text files and working around a language never designed for the job. WebAssembly, standardised by the W3C and shipped in all major browsers in 2017, took the lesson and built a purpose-made binary format instead.
+
+## What a WebAssembly module actually is
+
+A .wasm file is a binary module divided into sections. It declares types, imported functions it expects from the host, its own functions, tables, linear memory, globals, exports, and the actual code. The instructions form a stack machine: values are pushed onto an operand stack, operations pop their inputs and push results. There are no registers in the format itself; the engine's compiler allocates real registers when it translates the module to machine code for your CPU.
+
+Two design choices make Wasm fast to load. First, it is binary and compact, typically much smaller than equivalent JavaScript source, and it can be compiled while it streams over the network, so execution can start before the download finishes. Second, the format is designed for single-pass validation and compilation. The engine checks types as it reads, without the expensive analysis a JavaScript engine performs to guess what your code means. Types are explicit in the binary: i32, i64, f32, f64, and newer additions such as 128-bit vectors for SIMD. The compiler knows exactly what every value is, so it can generate tight machine code immediately, with no speculation and no deoptimisation cliff.
+
+<Callout title="Near-native, not native">
+WebAssembly typically runs within roughly 10 to 30 percent of equivalent native code, sometimes closer. The remaining gap comes from sandbox checks, bounds checks on memory access, and the fact that the compiler optimises quickly at load time rather than spending minutes like a native release build.
+</Callout>
+
+## Linear memory and the sandbox
+
+The heart of the Wasm security model is linear memory: a single contiguous, resizable array of bytes that belongs to the module. All loads and stores are offsets into this array, and the engine bounds-checks every access, usually with hardware tricks such as guard pages so the check costs almost nothing. A module cannot read or write anything outside its own memory. It has no pointers to host objects, no access to the file system or network, and no system calls.
+
+That isolation is what makes Wasm safe to run from an untrusted website, and it is also why Wasm escaped the browser. Because a module can only do what its host explicitly allows through imported functions, the same sandboxing works for server-side plugins, edge functions, and user-supplied code in a database or a CDN. Interfaces such as WASI, the WebAssembly System Interface, define a standard set of host capabilities — files, clocks, randomness — granted capability by capability, so a module gets exactly the access it is handed and nothing more.
+
+Structured control flow adds another layer. Wasm has no arbitrary jumps or goto; control flow is built from blocks, loops, and branches to enclosing labels. This makes code easy to validate, prevents jumping into the middle of an instruction, and historically made return-oriented programming attacks much harder than in native code, because there are no raw code pointers to hijack. Function calls through tables are type-checked against a declared signature.
+
+## The boundary with JavaScript
+
+In the browser, Wasm and JavaScript are partners. JavaScript fetches and instantiates the module, passes in imports, and calls exported functions. Early on, only numbers could cross the boundary, so strings and objects had to be copied through linear memory manually, which made chatty interfaces painfully slow. The boundary has steadily improved: engines optimise calls between the two, and proposals such as reference types let Wasm hold references to host objects, while the component model aims to make composing modules from different languages routine.
+
+The practical rule still holds: Wasm wins when computation is heavy and crossings are few. Decode a video frame, run a physics step, compress a file, then hand back a result. If you call across the boundary thousands of times per frame for tiny operations, the overhead eats the advantage, and well-written JavaScript may be simpler and just as fast. Good Wasm architectures batch work: JavaScript handles the DOM, events, and networking; Wasm crunches arrays in its linear memory.
+
+## Threads, SIMD, and growing up
+
+The original release was deliberately minimal — a minimum viable product. Since then the platform has grown up. Threads with shared memory and atomic operations allow true multicore parallelism in the browser, gated behind cross-origin isolation headers because of Spectre-class side channels. SIMD instructions process 128-bit vectors, accelerating image filters, codecs, and machine-learning kernels. Tail calls, exception handling, and garbage collection proposals extend the languages that compile well: with Wasm GC, languages such as Java, Kotlin, and Dart can target the web without shipping their own collector.
+
+That last point matters. Wasm began as a target for C-like languages with manual memory management. Garbage-collected languages originally had to bundle a runtime into the module, inflating size. Native GC support lets the engine manage objects, which is one reason Flutter and other frameworks bet on Wasm for the web.
+
+## A small example
+
+You rarely write Wasm by hand, but its text format, WAT, shows the stack machine clearly. This module exports an add function:
+
+```wat
+(module
+  (func (export "add") (param i32 i32) (result i32)
+    local.get 0
+    local.get 1
+    i32.add))
+```
+
+JavaScript loads and calls it like any other function:
+
+```js
+const response = await fetch("add.wasm");
+const bytes = await response.arrayBuffer();
+const result = await WebAssembly.instantiate(bytes);
+const add = result.instance.exports.add;
+console.log(add(19, 23));
+```
+
+Real projects use toolchains instead: Emscripten for C and C++, wasm-pack and wasm-bindgen for Rust, TinyGo or the standard Go compiler for Go. These generate the glue code that moves strings, arrays, and objects across the boundary so you do not have to.
+
+## WebAssembly versus JavaScript
+
+| Dimension | JavaScript | WebAssembly |
+| --- | --- | --- |
+| Form | Text source, parsed at load | Compact binary, stream-compiled |
+| Typing | Dynamic, JIT speculates | Static types in the format |
+| Startup | Parse and warm up | Validate and compile in one pass |
+| Peak speed | Fast, with deoptimisation risk | Near-native, predictable |
+| Memory | Garbage-collected objects | Linear memory, manual or GC proposal |
+| DOM access | Direct | Through JavaScript imports |
+| Best fit | UI, logic, glue | Codecs, games, compute kernels |
+
+Neither replaces the other. The web platform is deliberately bilingual, and the interesting engineering is choosing which side of the boundary each piece of work belongs on.
+
+## Beyond the browser
+
+Some of the most consequential Wasm adoption has nothing to do with web pages. Cloudflare Workers and similar edge platforms run Wasm modules with millisecond cold starts, far faster than containers, because a module is just validated bytecode in a sandbox rather than a booted operating system image. Shopify runs merchant-supplied functions in Wasm to customise checkout safely. Databases, proxies such as Envoy, and plugin systems use it to run untrusted extensions without giving them the keys to the process. The component model and WASI Preview 2 push this further, defining portable interfaces so a module built once can run in a browser, on an edge node, or inside an application.
+
+The pattern is the same everywhere: when you need to run code you do not fully trust, fast, with a hard resource boundary, Wasm is now a default answer — the role containers played for services and JavaScript played for pages.
+
+## Pitfalls and honest limits
+
+Wasm is not magic. Modules can be large; a bundled runtime plus application can mean megabytes before anything renders, so code splitting and compression matter. Debugging is improving but still behind native tooling, with source maps and DWARF support varying by browser. The DOM remains JavaScript territory, so UI-heavy apps gain little. Floating-point behaviour is deterministic in most operations but some edge cases differ across hardware. And performance claims deserve suspicion: a naive port of C code with heavy boundary crossings can be slower than the JavaScript it replaced. Measure with real workloads, not microbenchmarks.
+
+## Key takeaways
+
+- WebAssembly is a compact binary compilation target, standardised by the W3C, that runs in the browser sandbox at near-native speed.
+- Explicit types and a stack-machine format allow single-pass validation and fast, predictable compilation with no JIT speculation.
+- Linear memory plus capability-based imports keep modules isolated: a module can only touch its own memory and what the host hands it.
+- JavaScript and Wasm are partners; Wasm wins on heavy computation with few boundary crossings, JavaScript owns the DOM and glue logic.
+- Threads, SIMD, and garbage collection proposals have widened Wasm from C-like languages to Kotlin, Dart, and more.
+- Outside the browser, Wasm powers edge functions and safe plugin systems where fast cold starts and hard isolation matter.
+- Watch module size, debugging maturity, and boundary overhead; measure real workloads before committing.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert module and memory sizes between bytes, kilobytes and megabytes.'},{name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode binary payloads when embedding or inspecting module data.'},{name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare generated glue code or WAT output between builds.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format the JSON your JavaScript layer exchanges with a module.'},{name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test patterns while processing text outside the Wasm boundary.'}]} />

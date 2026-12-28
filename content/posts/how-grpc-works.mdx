@@ -1,0 +1,109 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A modern application is rarely one program. It is a checkout service calling a payments service calling a fraud service calling an inventory service, dozens of times per user click, across machines that fail in creative ways. How those services talk to each other — the format, the contract, the timeouts, the streaming — quietly determines whether the system is fast and debuggable or a swamp of JSON parsing and mystery latency. gRPC is Google's answer to that problem, open-sourced in 2015 from the internal system called Stubby, and now one of the default choices for service-to-service communication.
+
+gRPC lets you define a service as a set of typed methods in a schema file, generate client and server code in almost any language, and call remote methods as if they were local functions — while underneath, Protocol Buffers serialise the data into a compact binary form and HTTP/2 carries it over a multiplexed connection with streaming, deadlines, and cancellation built in. Each of those pieces earns its place, and each has trade-offs worth understanding before you adopt it.
+
+## The contract: Protocol Buffers
+
+Everything starts with a .proto file. You declare messages — structured data with named, numbered fields — and services with methods that take and return those messages:
+
+```proto
+syntax = "proto3";
+
+service Inventory {
+  rpc GetStock (StockRequest) returns (StockReply);
+  rpc WatchStock (StockRequest) returns (stream StockReply);
+}
+
+message StockRequest {
+  string sku = 1;
+}
+
+message StockReply {
+  string sku = 1;
+  int32 available = 2;
+  int64 updated_at_unix = 3;
+}
+```
+
+The numbers are the real identity of each field on the wire. Names exist for humans and generated code; the binary encoding carries the field number and a wire type. That design decision drives gRPC's famous compatibility story. You can add new fields freely: old readers ignore numbers they do not know, and new readers see a default value for fields old writers never sent. You can rename a field without breaking the wire format. What you must never do is reuse a retired field number for a different meaning, which is why proto files reserve deleted numbers explicitly.
+
+The compiler, protoc, plus language plugins generate idiomatic stubs: a client class with methods you call, and a server base class you implement. The contract is therefore checked at compile time on both sides. Rename a method or change a type incompatibly and builds break loudly, instead of production breaking quietly at 3 a.m. — the failure mode of hand-rolled JSON APIs where the schema lives in a wiki page nobody updated.
+
+## Why binary beats JSON here
+
+Protocol Buffers encode integers as variable-length varints, omit field names entirely, and skip fields holding default values. A message that takes 120 bytes as JSON often takes 30 as protobuf, and parsing is a tight loop over bytes rather than a text scanner allocating strings for every key. For services exchanging millions of messages, that means less bandwidth, less CPU, and lower tail latency.
+
+The cost is human readability. You cannot curl a gRPC endpoint and eyeball the response; you need tooling such as grpcurl with reflection, or the schema at hand. Debugging across team boundaries gets harder, and intermediaries such as generic HTTP proxies understand less of what passes through. This is precisely why gRPC dominates inside data centres, where both ends are yours, while public APIs still favour JSON over REST, where strangers with browsers and curl need to succeed without your toolchain.
+
+<Callout title="Schema first is the real feature">
+The binary format gets the headlines, but the deeper win is the enforced contract. A .proto file in version control, reviewed like code, with generated stubs on both sides, removes an entire class of integration drift.
+</Callout>
+
+## HTTP/2 as the transport
+
+gRPC runs over HTTP/2, and it uses the parts of HTTP/2 that REST usually ignores. One TCP connection carries many concurrent streams, each stream is one RPC, and frames from different calls interleave without head-of-line blocking at the HTTP layer. Headers are compressed with HPACK, metadata rides as headers and trailers, and the final status of a call travels in trailers after the message body — which is why gRPC needs HTTP/2 rather than HTTP/1.1, where trailers are unreliable.
+
+Flow control is built in at two levels: per-stream and per-connection windows stop a fast sender from drowning a slow receiver, which matters enormously for streaming. TLS is the default expectation; plaintext exists for local development, but production gRPC is almost always encrypted, often with mutual TLS so services authenticate each other with certificates rather than shared secrets.
+
+Browsers are the awkward case. Browsers cannot speak raw HTTP/2 framing the way gRPC requires, so browser clients use gRPC-Web, a variant that encodes trailers into the body and needs a proxy such as Envoy to translate. It works well for request-response calls, but client-side and bidirectional streaming from the browser remain limited — one more reason gRPC lives primarily between servers.
+
+## Four kinds of RPC
+
+Unary RPC is the familiar request-response: one message in, one message out. The other three kinds are where gRPC separates itself from REST.
+
+Server streaming sends one request and receives a sequence of responses over time: watch this stock level, tail these logs, stream search results as they are found. Client streaming reverses it: the client sends a sequence — sensor readings, file chunks, telemetry batches — and the server replies once at the end with a summary. Bidirectional streaming opens both directions independently on the same stream, so a chat service, a multiplayer game, or a synchronisation protocol can exchange messages in whatever order the application demands, with flow control keeping either side honest.
+
+Streaming changes how you design. A long-lived stream is stateful: it pins work to one server instance, complicates load balancing, and needs a story for reconnection and resumption. Used well, it replaces polling loops and awkward WebSocket side-channels with typed, backpressured message flows. Used carelessly, it recreates every hard problem of connection management inside your business logic.
+
+## Deadlines, cancellation, and status codes
+
+Every gRPC call carries a deadline: an absolute point in time by which the caller stops caring. Deadlines propagate. If service A calls B with two seconds left, and B calls C, B passes the remaining budget along, so C knows not to start work nobody will wait for. When a deadline expires, the call is cancelled, and cancellation propagates too, letting downstream services abandon wasted work instead of computing answers for a caller that already gave up. In a deep call tree under load, this is the difference between graceful degradation and a retry-driven collapse.
+
+Errors are structured. Each call ends with a status code from a small, well-defined set — OK, CANCELLED, UNKNOWN, INVALID_ARGUMENT, DEADLINE_EXCEEDED, NOT_FOUND, ALREADY_EXISTS, PERMISSION_DENIED, RESOURCE_EXHAUSTED, FAILED_PRECONDITION, ABORTED, OUT_OF_RANGE, UNIMPLEMENTED, INTERNAL, UNAVAILABLE, DATA_LOSS, UNAUTHENTICATED — plus a human-readable message and optional rich error details packed as protobuf messages. The discipline matters: UNAVAILABLE means try again later, INVALID_ARGUMENT means do not bother, and clients can implement retry policy on that distinction instead of parsing English error strings.
+
+Retries themselves are configurable per method, with backoff and a budget, but only safe for idempotent operations. gRPC will happily retry a payment call if you tell it to; knowing which methods may repeat is your job, ideally backed by idempotency keys in the request.
+
+## Load balancing and service discovery
+
+HTTP/2 multiplexing creates a subtle trap. A client opens one connection and sends every RPC down it, so a naive TCP load balancer sees one flow and pins all traffic to a single backend. gRPC therefore expects smarter balancing: either a proxy such as Envoy or Linkerd that understands HTTP/2 streams and balances per request, or client-side load balancing where the client resolves all backend addresses, opens connections to several, and picks per call with policies such as round-robin or least-request.
+
+Name resolution is pluggable for the same reason. In Kubernetes, headless services expose pod IPs directly so clients can balance across them; in larger estates, xDS — the configuration protocol from Envoy — feeds gRPC clients endpoints, weights, and circuit-breaking rules dynamically. Ignoring this layer is the most common reason a gRPC deployment mysteriously sends everything to one overloaded instance while its neighbours idle.
+
+## gRPC compared with REST and GraphQL
+
+| Dimension | gRPC | REST with JSON | GraphQL |
+| --- | --- | --- | --- |
+| Contract | .proto schema, code-generated | OpenAPI, often optional | Schema, client-shaped queries |
+| Encoding | Binary protobuf | Text JSON | Text JSON |
+| Streaming | Four RPC kinds, bidirectional | Awkward, usually SSE or WebSockets | Subscriptions, typically WebSockets |
+| Browser support | Via gRPC-Web and a proxy | Native | Native |
+| Deadlines and cancellation | Built in, propagated | Manual, per hop | Manual |
+| Best fit | Internal services, low latency | Public APIs, broad compatibility | Flexible client data needs |
+
+These tools overlap but optimise for different audiences. Public and partner APIs reward universality; internal service meshes reward contracts, speed, and streaming.
+
+## Operating gRPC in production
+
+Interceptors — middleware on both client and server — are where cross-cutting concerns live: authentication, logging, metrics, tracing context, and rate limiting. OpenTelemetry instrumentation for gRPC is mature, so a trace can follow a request across services automatically. Health checking has a standard protocol, reflection lets tools discover services at runtime, and channelz exposes connection diagnostics.
+
+Versioning discipline decides whether the contract helps or hurts. Add fields, never renumber, reserve retired numbers, and prefer new methods over changing semantics of old ones. Keep messages small and purpose-built rather than one giant shared message every service imports. Set deadlines on every call, always — an RPC without a deadline is a thread or goroutine waiting forever on a dead peer. And test the failure paths: kill a backend mid-stream, expire deadlines under load, and confirm retries do not multiply traffic into an outage.
+
+## When to choose something else
+
+If your clients are browsers or third parties, REST or GraphQL will serve them better. If messages are huge files, stream them through object storage rather than RPC. If your team is small and the system is a monolith with two endpoints, gRPC's toolchain is overhead without payoff. The technology shines when many services, many languages, strict contracts, and latency budgets collide — exactly the environment it was born in.
+
+## Key takeaways
+
+- gRPC defines services in .proto schema files and generates typed client and server stubs, making the contract compile-time checked.
+- Protocol Buffers encode fields by number in a compact binary form; adding fields is safe, reusing retired numbers is not.
+- HTTP/2 provides multiplexed streams, header compression, trailers for status, and flow control on a single connection.
+- Four RPC kinds — unary, server streaming, client streaming, and bidirectional streaming — cover polling replacements and real-time flows.
+- Deadlines and cancellation propagate across hops, so downstream work stops when the caller stops waiting.
+- Status codes are a small, precise set that clients can retry against; only retry idempotent methods.
+- Load balancing must understand HTTP/2 streams, via a proxy or client-side balancing, or traffic pins to one backend.
+- Browsers need gRPC-Web plus a proxy, so gRPC fits internal services best while REST and GraphQL serve public clients.
+
+<ToolLinks tools={[{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Test the HTTP endpoints sitting alongside your gRPC services.'},{name:'HTTP Status Code Reference',url:'https://meridianparagon.com/http-status-code-reference',note:'Look up HTTP codes when mapping them to gRPC status values.'},{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Check whether a service host and port are reachable before debugging RPCs.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format JSON when comparing payloads against protobuf messages.'},{name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Generate idempotency keys and request identifiers for safe retries.'}]} />

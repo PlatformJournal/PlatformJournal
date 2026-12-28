@@ -1,0 +1,105 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Pull the power cord on a running computer and, almost every time, your files are still there when it boots again — not half-written, not scrambled, not pointing at somebody else's data. That is not luck. A file system is a small database living on a disk, and like any database it has to survive crashes in the middle of an update. The machinery that makes this possible — inodes, directory entries, allocation bitmaps, and above all the journal — is some of the most elegant engineering in an operating system.
+
+This article explains how a modern file system such as ext4, XFS, APFS, or NTFS organises data on disk, what actually happens when you create, write, and delete a file, and how journaling and copy-on-write designs guarantee that a crash leaves the volume in a consistent state. Understanding this layer explains everything from why `fsync` is slow to why deleting a file does not erase it.
+
+## The disk is just numbered blocks
+
+At the bottom, storage hardware offers a flat array of fixed-size blocks, historically 512 bytes and today usually 4096 bytes. The device knows nothing about files, folders, or names; it reads and writes numbered blocks. Everything else — the tree of directories you see, permissions, timestamps — is data structures the file system maintains inside those blocks.
+
+A file system divides the volume into regions. There is a superblock describing the whole volume: its size, block size, feature flags, and where other structures live. There are allocation bitmaps, one bit per block, recording which blocks are free and which are in use. There are inode tables. And there is the bulk of the space: data blocks holding file contents. ext4 splits the volume into block groups, each with its own bitmaps and inode table, so that a file's metadata and data tend to sit near each other — a locality optimisation that mattered enormously on spinning disks and still helps on flash.
+
+## Inodes: the file behind the name
+
+The central object is the inode, short for index node. An inode holds everything about a file except its name and its contents: the file type, permission bits, owner and group, size, timestamps, link count, and pointers to the data blocks. When you run `ls -i`, the number shown is the inode number, the file's true identity on that volume.
+
+Names live elsewhere. A directory is itself a file whose contents are a list of entries, each mapping a name to an inode number. This separation explains several behaviours that surprise newcomers. A hard link is simply a second directory entry pointing at the same inode; the link count in the inode tracks how many names exist, and the data is freed only when the count reaches zero and no process has the file open. Renaming a file within a volume is cheap because only a directory entry changes — no data moves. And deleting a file that a process still has open unlinks the name but keeps the inode and blocks alive until the last file descriptor closes, which is why a log file deleted by mistake keeps consuming disk space until the daemon restarts.
+
+<Callout title="A file name is not the file">
+The inode is the file. Directory entries are just name-to-inode mappings, which is why hard links, atomic renames, and delete-while-open all behave the way they do. Tools that talk about inode numbers are talking about identity; paths are only labels.
+</Callout>
+
+## How an inode points at data
+
+Small files fit their block pointers directly in the inode. Classic Unix file systems stored twelve direct pointers plus single, double, and triple indirect blocks — blocks full of pointers to other blocks — giving a tree that scales from tiny files to huge ones while keeping small-file access to a single seek. Modern systems mostly replaced indirection with extents: a record saying "this run of the file occupies blocks 50000 through 51200 contiguously." A large, unfragmented file needs only a handful of extents, stored in a small B-tree rooted in the inode. Extents are more compact, faster to traverse, and they encourage the allocator to hand out contiguous space, which keeps sequential reads fast.
+
+Many file systems also store tiny files inline. ext4 can keep a very small file's data inside the inode itself, and APFS and NTFS have similar tricks. A directory full of small configuration files then costs almost no extra I/O, because reading the inode reads the data.
+
+## What happens when you write a file
+
+Creating a file and writing to it touches many structures at once. The file system must allocate an inode, add a directory entry, allocate data blocks, update the bitmaps, write the data, and update the inode's size and timestamps. If power dies halfway through — say the directory entry points at an inode whose block pointers were never written — the volume is corrupt. The core problem of file system design is making this multi-block update atomic on hardware that only guarantees single-block writes, and even those can tear.
+
+Two families of solutions dominate: journaling and copy-on-write.
+
+## Journaling: write the plan before doing it
+
+A journaling file system keeps a dedicated log area, the journal. Before modifying metadata in place, it writes a description of the intended changes into the journal as a transaction, ending with a commit record and checksums. Only once the transaction is safely on disk does it apply the changes to their final locations — a step called checkpointing. If the machine crashes, recovery replays any committed transactions found in the journal and discards incomplete ones. The volume ends up either entirely before or entirely after each transaction, never in between.
+
+The subtlety is ordering. The journal write must reach the platter or flash before the in-place updates begin, so the file system issues cache-flush commands (barriers) at transaction boundaries. This is why journaling costs performance: every metadata change is written twice, and flushes serialise I/O. It is also why drives that lie about their write caches are so dangerous — if a flush is acknowledged before data is durable, the ordering guarantee collapses and corruption follows.
+
+Journaling modes trade safety against speed. In full data journaling, file contents also pass through the journal, which is safest but slowest. Metadata-only journaling, the ext4 default in its ordered mode, journals only metadata but forces data blocks to disk before the metadata transaction that references them commits. That prevents the classic disaster of a file pointing at stale blocks full of someone else's old data after a crash, while avoiding double-writing every byte. Writeback mode drops even that ordering for speed, accepting that a crash can leave old data visible in a newly extended file.
+
+```text
+write path (ordered journaling)
+1. allocate blocks, write file data to them
+2. flush so data is durable
+3. write metadata transaction to journal, with commit record
+4. flush so the transaction is durable
+5. checkpoint: apply metadata to final locations
+6. mark journal space reusable
+
+crash before step 4  -> transaction discarded, file unchanged
+crash after step 4   -> replay journal, file fully updated
+```
+
+## Copy-on-write: never overwrite live data
+
+ZFS, Btrfs, and APFS take the opposite approach: never modify a block that is currently part of the live file system. To update a file, write the new data to fresh blocks, then write new versions of every metadata block on the path up to the root, and finally swing a single root pointer to the new tree. That final pointer write is the atomic commit. A crash before it leaves the old, fully consistent tree in place; a crash after it leaves the new one. There is no journal to replay, so mount after a crash is nearly instant.
+
+Copy-on-write buys extra features almost for free. Because old blocks are not overwritten, keeping an old root pointer gives you a snapshot: a frozen, read-only view of the volume that costs only the blocks that later change. Checksums on every block, verified against a tree of hashes, let ZFS and Btrfs detect silent data corruption — bit rot — and repair it from a redundant copy. The costs are real too: updates scatter writes across the disk, free-space management is harder, and a nearly full copy-on-write volume can become painfully slow because every write needs new space before old space is released.
+
+## The page cache and the meaning of fsync
+
+Most writes never go straight to disk. The kernel copies your data into the page cache in RAM and returns immediately; background threads flush dirty pages later, batching and reordering for efficiency. This is why writes feel fast and why pulling the plug can lose the last seconds of work. A successful `write()` call means the kernel accepted the data, not that it is durable.
+
+`fsync` is the contract that closes the gap: it forces the file's dirty data and the metadata needed to reach it out to stable storage and waits. Databases call it at every commit, which is why transaction throughput on a single disk is bounded by flush latency. `fdatasync` skips metadata that is not needed to read the data back, such as timestamps, and is slightly cheaper. Directory entries need their own fsync on the parent directory if you must guarantee a newly created or renamed file survives a crash — a detail behind many real-world data-loss bugs, including in well-known databases that initially forgot it.
+
+<Callout title="Rename is atomic, durability is not automatic">
+Renaming a temporary file over the target is atomic with respect to readers, which makes it the standard safe-update pattern. But to survive a crash you must fsync the file before the rename and fsync the directory after it. Atomicity and durability are separate guarantees.
+</Callout>
+
+## Allocation, fragmentation, and flash
+
+Where new blocks come from matters. Allocators try to place a file's blocks contiguously and near its inode, and they delay allocation until flush time so they know the file's final size — ext4's delayed allocation dramatically reduces fragmentation for files written in one go. Fragmentation still accumulates over years of churn, which is why Btrfs and XFS ship online defragmentation tools, though on SSDs the penalty is far smaller than on spinning disks.
+
+Flash changes the rules again. SSDs cannot overwrite a page in place; they write to fresh pages and erase in large blocks, with a flash translation layer remapping logical blocks underneath the file system. The TRIM (discard) command lets the file system tell the drive which blocks are free, improving write performance and wear levelling. APFS was designed for flash from the start, with copy-on-write, snapshots, and space sharing between cloned files — copying a file can share blocks until one copy is modified.
+
+## Recovery and fsck
+
+Journaling made the old ritual of running `fsck` over the whole volume after every crash mostly obsolete: replaying a journal of a few hundred megabytes takes seconds. But journaling only guarantees structural consistency, not that your application data makes sense — a half-written document is still half-written, just neatly stored. Full consistency checks still run occasionally to catch hardware faults and bugs, and checksumming file systems can scrub the whole volume in the background, verifying every block against its hash.
+
+| Design | Crash recovery | Snapshots | Write cost | Examples |
+| --- | --- | --- | --- | --- |
+| Journaling | Replay journal | Not built in | Metadata written twice | ext4, XFS, NTFS |
+| Copy-on-write | Instant, swing root | Cheap and native | New blocks for every update | ZFS, Btrfs, APFS |
+| Log-structured | Replay log tail | Possible | Sequential writes, needs cleaning | F2FS, NILFS |
+
+## Why this matters to developers
+
+File system semantics leak into application correctness. If your program must not lose acknowledged data, you need fsync in the right places, and you should expect it to be slow. If you update files in place, a crash can leave a torn mixture of old and new; write-to-temp-then-rename avoids it. If you delete files for privacy, unlinking only removes the name — the blocks remain until reused, and on flash even overwriting is unreliable because of wear levelling, so encryption with key destruction is the honest answer. And if a volume fills up, remember that deleted-but-open files and snapshots both hold space invisibly.
+
+The file system is where the abstract idea of a file meets the physical reality of blocks that can lose power mid-write. Inodes give files identity independent of names, extents map them onto storage efficiently, and journals or copy-on-write trees turn fragile multi-block updates into atomic transactions. Every database, container image, and photo library you use stands on these guarantees.
+
+## Key takeaways
+
+- A disk is an array of blocks; the file system is a database of inodes, directory entries, bitmaps, and extents stored in those blocks.
+- The inode is the file's identity and holds metadata and block pointers; names are directory entries pointing at inodes, which explains hard links and delete-while-open.
+- Extents describe contiguous runs of blocks, replacing indirect pointer trees in modern file systems.
+- Journaling writes metadata changes to a log before applying them, so crash recovery replays committed transactions and discards incomplete ones.
+- Copy-on-write never overwrites live blocks; swinging one root pointer commits the update and makes snapshots and checksums natural.
+- `write()` only reaches the page cache; `fsync` (plus a directory fsync for new names) is what makes data durable.
+- Deleting a file removes its name, not necessarily its data — important for both disk-full mysteries and privacy.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert between bytes, blocks, and gigabytes when sizing volumes and journals.'},{name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Decode inode timestamps while inspecting file metadata.'},{name:'Cron Expression Generator',url:'https://meridianparagon.com/cron-expression-generator',note:'Schedule snapshot, scrub, and backup jobs for your volumes.'},{name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Generate filesystem and partition UUIDs for scripts and fstab entries.'},{name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare configuration files before and after a restore.'}]} />

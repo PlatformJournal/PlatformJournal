@@ -1,0 +1,109 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Your program looks like a calm sequence of statements: read a value, add two numbers, compare, jump, store a result. The processor running it is anything but calm. A modern CPU core can fetch, decode, and begin executing many instructions in the same clock cycle, work on dozens of instructions at once in different stages, guess which way branches will go before the answer is known, and keep copies of your data in several layers of cache so that main memory — which is painfully slow by comparison — rarely has to be consulted. The illusion of a simple, sequential machine is maintained by an enormous amount of hardware working very hard underneath.
+
+This article walks through that machinery. We will follow an instruction from memory into the core, see how pipelining overlaps work, why caches exist and how they are organised, how out-of-order execution and branch prediction squeeze out more speed, and where the whole design runs into physical limits. Understanding this layer explains a great deal of everyday performance behaviour: why one loop runs ten times faster than a nearly identical one, why memory access patterns matter so much, and why clock speed stopped being the headline number years ago.
+
+## The basic cycle: fetch, decode, execute
+
+At its heart, a CPU repeats a simple cycle billions of times per second. It fetches the next instruction from memory at the address held in the program counter, decodes the bits to work out what operation is being requested and which registers or memory locations are involved, executes the operation, and writes the result back. Then the program counter advances — usually to the next instruction, sometimes to a jump target — and the cycle repeats.
+
+Registers are the fastest storage in the machine: a small set of named slots inside the core itself, each holding a value the processor is actively working with. An arithmetic instruction typically reads one or two registers, sends them through an arithmetic logic unit (ALU) that can add, subtract, compare, and perform bitwise operations, and stores the outcome in another register. Load and store instructions move data between registers and memory. Branch instructions change the program counter, implementing loops, conditionals, and function calls.
+
+Instruction sets define the vocabulary. x86-64, used in most laptops and servers, has variable-length instructions with decades of accumulated extensions. ARM, dominant in phones and increasingly in servers and laptops, uses fixed-width instructions in its 64-bit mode and a cleaner, more regular design. RISC-V is an open instruction set built on similar reduced-instruction principles. The differences matter to compiler writers and to power efficiency, but the underlying execution machinery described here is broadly shared by all high-performance cores.
+
+A tiny fragment of assembly makes the model concrete:
+
+```asm
+mov  rax, [counter]   ; load counter from memory into register rax
+add  rax, 1           ; increment it
+mov  [counter], rax   ; store it back
+cmp  rax, 100         ; compare with 100
+jl   loop_start       ; jump back if less than 100
+```
+
+Five instructions, each conceptually simple. The interesting question is how the hardware runs billions of these per second when a single trip to main memory takes roughly a hundred nanoseconds — hundreds of clock cycles. Two answers dominate: never wait when you can overlap, and keep data close.
+
+## Pipelining: the assembly line
+
+The first trick is pipelining, borrowed directly from the factory assembly line. Instead of finishing one instruction completely before starting the next, the core splits execution into stages — fetch, decode, execute, memory access, write-back in the classic five-stage textbook design — and lets different instructions occupy different stages simultaneously. While one instruction is executing, the next is being decoded and the one after that is being fetched.
+
+In steady state, a five-stage pipeline completes one instruction per cycle even though each individual instruction takes five cycles from start to finish. Throughput rises; latency for a single instruction does not fall. Modern cores use much deeper pipelines, often fifteen to twenty or more stages, which allows each stage to do less work and therefore run at a higher clock frequency.
+
+Pipelines stall when an instruction needs something that is not ready. The main causes are worth naming:
+
+| Hazard | What happens | Typical remedy |
+| --- | --- | --- |
+| Data hazard | An instruction needs a result the previous one has not produced yet | Forwarding results directly between stages; reordering |
+| Control hazard | A branch decides where execution goes next, but the outcome is unknown | Branch prediction, covered below |
+| Structural hazard | Two instructions want the same hardware unit in the same cycle | More execution units; scheduling |
+| Memory hazard | A load misses the cache and data must come from RAM | Caches, prefetching, doing other work meanwhile |
+
+Every stall is a bubble: cycles where stages sit idle and throughput drops. Much of modern CPU design is, in effect, an elaborate campaign against bubbles.
+
+## Superscalar and out-of-order execution
+
+Pipelining gives one instruction per cycle. Superscalar design goes further by widening the pipeline: fetch and decode several instructions at once and dispatch them to multiple execution units — several ALUs, load and store units, floating-point and vector units — so that four, six, or more instructions can complete per cycle. The ceiling is called instruction-level parallelism: how much independent work the program actually contains.
+
+The catch is that programs are written sequentially, and a naive core must respect that order. If instruction three depends on instruction one, but instruction two is independent, a strictly in-order core still processes them in sequence. Out-of-order execution removes that constraint. The core looks ahead through a window of upcoming instructions — modern designs track well over two hundred in flight — and issues each one as soon as its inputs are ready, regardless of program order. Results are then retired, made architecturally visible, in the original order, so the program behaves exactly as if everything ran sequentially. Only the timing changes.
+
+Renaming is the enabling trick. Programs reuse register names constantly, creating false dependencies: two unrelated computations both using the same register name appear dependent when they are not. The hardware maps each architectural register name onto a larger pool of physical registers, so independent values stop colliding. True dependencies — where a value is genuinely produced by one instruction and consumed by another — remain, and they set the real speed limit for many loops: a chain of dependent additions advances at the latency of one addition per step, no matter how wide the machine is.
+
+<Callout title="Latency versus throughput">
+Two numbers describe almost everything in this article. Latency is how long one operation takes; throughput is how many operations finish per unit of time. Pipelining, superscalar issue, and out-of-order execution all raise throughput while leaving individual latencies largely intact. Code dominated by a dependent chain is latency-bound, and no amount of width will rescue it — only restructuring the algorithm to expose independent work will.
+</Callout>
+
+## Branch prediction and speculation
+
+Branches are everywhere: every if statement, loop condition, and function return. A branch creates a control hazard because the core does not know which instructions to fetch next until the branch condition is computed, which may take many cycles if it depends on a load from memory. Waiting would drain the pipeline constantly — branches occur roughly every five to seven instructions in typical code.
+
+So the core guesses. A branch predictor records history: whether this branch was taken last time, patterns across recent branches, correlations with other branches. Modern predictors are sophisticated pattern-recognition circuits, often using perceptron-like or table-based schemes, and they predict typical program branches with accuracy well above ninety-five percent. A related structure, the branch target buffer, remembers where taken branches go, so fetching can redirect immediately.
+
+On a prediction, the core speculatively executes down the guessed path. If the guess proves right, the work was free — the pipeline never stalled. If it proves wrong, the speculative instructions are discarded, the pipeline is flushed, and fetching restarts at the correct address. A misprediction typically costs on the order of fifteen to twenty cycles, which is why unpredictable branches — for example, a branch on random data inside a tight loop — can halve performance. Sorting data before processing it, or replacing branches with branchless arithmetic, are classic optimisations precisely because they make prediction easy or unnecessary.
+
+Speculation has a shadow side. Speculative execution touches caches and other microarchitectural state even for instructions that are later discarded, and in 2018 the Spectre and Meltdown attacks showed that this footprint can leak secrets across security boundaries. Mitigations in hardware and operating systems have since reduced the exposure, at some performance cost, but the episode permanently changed how the industry thinks about speculation: it is a performance feature with security consequences.
+
+## The memory hierarchy and caches
+
+A core running at several gigahertz completes a cycle in a fraction of a nanosecond. Main memory, DRAM, delivers data with a latency around eighty to one hundred nanoseconds — hundreds of cycles. If every load waited for DRAM, the fastest core imaginable would spend nearly all its time idle. The memory hierarchy bridges this gap with layers of cache: small, fast memories that hold copies of recently used data, on the bet that programs exhibit locality. Temporal locality means data used once will likely be used again soon; spatial locality means data near recently used data will likely be used next.
+
+| Level | Typical size per core | Typical latency | Notes |
+| --- | --- | --- | --- |
+| Registers | A few hundred bytes | 0 cycles | Named directly by instructions |
+| L1 cache | 32 to 64 KB | About 4 cycles | Separate instruction and data caches |
+| L2 cache | 256 KB to 2 MB | About 12 to 15 cycles | Private to each core |
+| L3 cache | Tens of MB, shared | About 40 to 50 cycles | Shared across cores on the chip |
+| Main memory (DRAM) | Gigabytes | About 200 to 300 cycles | Off-chip, high bandwidth, high latency |
+
+Caches move data in blocks called cache lines, commonly sixty-four bytes. When you read one byte, the whole line arrives, which rewards sequential access: iterating through an array touches each line once and uses all of it, while jumping randomly through memory wastes most of every transfer and risks a miss on nearly every access. This is why data layout — storing fields that are used together next to each other, preferring arrays of simple values over webs of pointers — is often the single biggest performance lever in real programs.
+
+When a cache is full and a new line must come in, an old line is evicted, chosen by an approximation of least-recently-used. Modified lines must eventually be written back to memory. With multiple cores, caches must agree on the value of shared data, which is handled by coherence protocols: when one core writes a line, other copies are invalidated or updated. Coherence is invisible when it works, but it explains why two threads hammering different variables that happen to share a cache line can slow each other down dramatically — a phenomenon called false sharing.
+
+Hardware prefetchers add one more layer of guesswork: they watch access patterns and fetch lines into cache before the program asks, hiding latency for predictable streams. Like branch prediction, prefetching is speculation in service of keeping the pipeline fed.
+
+## Putting it together: one loop, many mechanisms
+
+Consider summing an array of a million numbers. The branch at the end of the loop is almost always taken, so the predictor nails it. Loads stream sequentially, so each cache line supplies several elements and the prefetcher runs ahead, hiding DRAM latency. The additions, though, form a dependent chain if written naively: each sum waits for the previous one. A compiler or a careful programmer breaks the chain with multiple partial sums, letting the out-of-order core overlap them and approach the throughput limit. Vector instructions go further, adding four or eight numbers per instruction. The same source-level loop can differ in speed by an order of magnitude depending on how well it cooperates with each mechanism.
+
+This is the practical moral: performance is rarely about raw clock speed. It is about feeding a wide, speculative, out-of-order machine with predictable branches, independent work, and data laid out for the cache hierarchy.
+
+## Clock speed, power, and why cores multiplied
+
+For decades, each processor generation ran faster than the last. That era ended in the mid-2000s when power density hit a wall: raising frequency demands raising voltage, and power grows roughly with the cube of frequency, so chips could no longer dissipate the heat. Clock speeds plateaued around three to five gigahertz, and progress shifted to doing more per cycle — wider pipelines, better prediction, larger caches — and to more cores per chip.
+
+Multicore shifts the burden to software: parallelism must now come from threads and processes, not just instruction-level overlap. Simultaneous multithreading, sold as Hyper-Threading and similar names, lets two threads share one core's execution units, filling bubbles left by stalls in either thread. It is a pragmatic admission that single threads rarely saturate the machine.
+
+Modern chips also mix core types: performance cores for demanding work and efficiency cores for background tasks, with the operating system scheduling accordingly. The fetch-decode-execute cycle has not changed in principle since the earliest stored-program computers. What changed is the scale of the machinery devoted to keeping that cycle fed — prediction, speculation, renaming, reordering, and layers of cache — all to preserve a simple programming model at extraordinary speed.
+
+## Key takeaways
+
+- A CPU repeats fetch, decode, execute, and write-back; registers hold working values, and branches redirect the program counter.
+- Pipelining overlaps instructions assembly-line style, raising throughput to one instruction per cycle in the classic design, while hazards introduce stalls.
+- Superscalar, out-of-order cores issue several independent instructions per cycle from a large window, retiring them in program order to preserve the sequential illusion.
+- Branch predictors guess control flow with high accuracy and execute speculatively; mispredictions flush the pipeline, and speculation itself carries security implications.
+- Caches exploit locality to bridge the huge latency gap to DRAM, moving sixty-four-byte lines through L1, L2, and shared L3 levels.
+- Data layout and access patterns often matter more than clock speed: sequential access, predictable branches, and independent work keep the machine fed.
+- Power limits ended the frequency race, pushing progress toward wider cores, more cores, and smarter speculation.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert between bytes, kilobytes, megabytes and beyond when sizing caches and memory'}, {name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Translate epoch timestamps while profiling timing and performance logs'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare two versions of hot code before and after an optimisation'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out speedups and cache hit-rate percentages quickly'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate random inputs to test branch prediction behaviour in benchmarks'}]} />

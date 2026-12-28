@@ -1,0 +1,105 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every program you run believes it owns the machine. It sees a vast, private, contiguous address space starting near zero, it allocates memory without asking where that memory physically is, and it never worries that dozens of other programs are running at the same time. None of this is true, and the elegant lie that makes it feel true is virtual memory — one of the most successful abstractions in computer science.
+
+Virtual memory gives each process its own virtual address space and translates every memory access from a virtual address to a physical address in RAM, in hardware, on every single load and store. That translation buys isolation between processes, protection of the operating system, the ability to run programs larger than physical memory, shared libraries mapped into many processes at once, and copy-on-write tricks that make process creation cheap. This article explains how the translation works: pages, page tables, the translation lookaside buffer, page faults, and the policies that decide what stays in RAM when memory runs short.
+
+## Why not use physical addresses directly?
+
+Early computers let programs address physical memory directly, and the problems were severe. Two programs could not both be loaded at the address they expected. A buggy or malicious program could read or overwrite another program's data, or the operating system's. Memory fragmented into holes too small to use. Swapping a program out to disk and back meant it had to return to exactly the same addresses.
+
+Virtual memory solves all of these by inserting a level of indirection. The addresses a program uses — virtual addresses — are mapped through tables maintained by the operating system to physical addresses, and the mapping can change at any time without the program noticing. Each process has its own mapping, so the same virtual address in two processes refers to different physical memory. The operating system controls the tables, so a process simply cannot name memory it does not own: unmapped or forbidden addresses fault instead of silently corrupting something.
+
+## Pages and frames
+
+Translation happens in fixed-size chunks. The virtual address space is divided into pages, and physical memory into frames of the same size — most commonly four kilobytes. A virtual address splits into a page number, which identifies the page, and an offset within the page, which passes through unchanged. Translation means looking up which frame currently holds that page, then combining the frame number with the offset to form the physical address.
+
+```text
+Virtual address (4 KB pages, 12-bit offset)
++---------------------------+------------------+
+|       Page number         |      Offset      |
++---------------------------+------------------+
+              |                      |
+        page table lookup            |
+              v                      v
++---------------------------+------------------+
+|       Frame number        |      Offset      |
++---------------------------+------------------+
+              Physical address
+```
+
+Four kilobytes is a compromise. Smaller pages waste less memory on partially used regions and allow finer-grained protection, but need bigger page tables and more translation entries. Larger pages — two megabytes or one gigabyte on x86-64, often called huge pages — shrink tables and improve translation coverage for large workloads such as databases, at the cost of coarser granularity. Many systems now use a mix, promoting suitable regions to huge pages automatically.
+
+Each page table entry records more than the frame number. It carries permission bits — readable, writable, executable, accessible from user mode or kernel only — plus status bits the hardware sets: whether the page has been accessed recently, and whether it has been modified (the dirty bit). A present bit says whether the page is currently in RAM at all. These few bits drive protection, replacement policy, and demand paging.
+
+## Page tables: mapping a huge space sparsely
+
+A flat table with one entry per page is impossible: a 64-bit address space with four-kilobyte pages would need trillions of entries. The answer is a multi-level page table, a tree. On x86-64, translation typically walks four levels (five on newer hardware): each level's table is itself one page, indexed by a slice of the virtual address, pointing to the next level, until the leaf entry gives the frame. Only branches of the tree that correspond to memory actually in use need to exist, so a process using a few megabytes pays for only a few kilobytes of tables.
+
+The walk is performed by hardware called the page-table walker, starting from a root pointer held in a register — CR3 on x86 — that the operating system switches on every context change between processes. The walk itself reads memory, potentially four separate accesses per translation, which would be ruinous if done naively for every load and store. Two things prevent that: the page tables themselves are cached in the ordinary data caches, and, far more importantly, translations are cached in a dedicated structure, the TLB.
+
+## The TLB: caching translations
+
+The translation lookaside buffer is a small, very fast cache inside the CPU that stores recent virtual-to-physical translations, usually with separate instruction and data TLBs and multiple levels. A TLB hit — the common case, well above ninety-nine percent for typical workloads — means translation costs essentially nothing and happens in parallel with the cache access. A TLB miss triggers a hardware page-table walk, which fills the TLB for next time.
+
+TLB reach is the amount of memory the TLB can cover: entries multiplied by page size. A TLB with, say, 1,536 entries covering four-kilobyte pages reaches only about six megabytes, so a program randomly accessing a gigabyte-sized dataset will miss constantly, paying walk latency again and again. This is one of the strongest arguments for huge pages in memory-intensive systems: two-megabyte pages multiply reach by five hundred with the same number of entries.
+
+When the operating system changes a mapping — unmapping memory, changing permissions, swapping a page out — stale TLB entries must be invalidated. On the local core that is a targeted instruction; across cores it requires inter-processor interrupts telling other cores to flush entries, a shootdown, which can be surprisingly expensive in systems that churn mappings. Address-space identifiers, tags stored in TLB entries identifying which process they belong to, avoid flushing the whole TLB on every context switch.
+
+<Callout title="Protection comes almost free">
+Because every access is translated and checked against permission bits in hardware, memory protection costs nearly nothing in the common case. A process cannot read kernel memory, execute data it wrote as code (unless allowed), or touch another process's pages, not because software checks each access, but because the translation simply does not permit it. Violations raise a page fault and the operating system decides the process's fate.
+</Callout>
+
+## Page faults: when the page is not there
+
+A page fault occurs when an access cannot be satisfied from the current mapping: the page is not present, or the access violates permissions. The hardware traps into the operating system, which examines the faulting address and decides what to do. Despite the name, most page faults are routine and invisible.
+
+The central idea is demand paging. When a program starts, the operating system does not load the whole executable into RAM. It sets up mappings describing where each region should come from — this range is code from the file, that range is zero-filled heap — and lets the program run. The first touch of each page faults, the kernel reads the data from disk or zeroes a fresh frame, installs the mapping, and restarts the instruction. Pages never touched are never loaded, startup is fast, and memory is spent only on what is actually used.
+
+Other common fault types include:
+
+- **Copy-on-write faults.** When a process forks, parent and child initially share the same physical pages, marked read-only. A write faults, the kernel copies just that page, and each process gets its own version. Forking a huge process is therefore cheap; only modified pages are ever duplicated.
+- **Stack growth.** The stack region is mapped with room to expand; touching a page just below the current stack, within limits, faults and the kernel extends the mapping.
+- **File-backed faults.** Memory-mapped files are paged in on demand and written back when dirty, unifying file I/O with ordinary memory access.
+- **Genuine errors.** Dereferencing a null pointer or touching unmapped memory is a fault the kernel cannot satisfy, delivered to the process as a segmentation fault.
+
+Minor faults are resolved without disk I/O — copy-on-write, zero pages, pages already in the page cache — and cost microseconds. Major faults require reading from storage and cost orders of magnitude more. Watching the major-fault rate is a classic way to detect a system that has run out of RAM and is thrashing.
+
+## When RAM runs out: replacement and swapping
+
+Physical memory is finite, but the sum of virtual address spaces routinely exceeds it. The operating system keeps the most useful pages resident and evicts others. Clean file-backed pages can simply be dropped and re-read later. Dirty anonymous pages — heap and stack data with no file behind them — must be written to swap space on disk before their frames can be reused, and read back on the next fault.
+
+Choosing victims is the page replacement problem. The optimal policy, evicting the page that will be used furthest in the future, is unknowable in practice, so systems approximate least-recently-used using the accessed bits hardware sets on each page. Linux and other kernels maintain lists of active and inactive pages, promoting pages that are referenced again and reclaiming from the cold end. The dirty bit matters too: evicting a clean page is free, while evicting a dirty one costs a write, so writeback is batched and done in the background where possible.
+
+| Concept | What it means | Why it matters |
+| --- | --- | --- |
+| Working set | Pages a process actively uses over a window | If it fits in RAM, faults are rare |
+| Thrashing | Working sets exceed RAM; constant paging | Throughput collapses as disk dominates |
+| Swap | Disk space holding evicted anonymous pages | Extends memory, at huge latency cost |
+| Page cache | RAM caching file contents | Makes file I/O fast; shrinks under pressure |
+| Overcommit | Promising more virtual memory than RAM plus swap | Lets sparse allocations succeed; risks OOM kills |
+
+Modern systems also compress evicted pages in RAM itself — zram on Linux, memory compression on macOS and Windows — trading CPU cycles for effectively larger memory, often a good deal since pages frequently compress two- or three-fold. And when memory truly runs out, the out-of-memory killer terminates a chosen process to keep the system alive, a blunt but necessary last resort.
+
+## Sharing, mapping, and other things indirection enables
+
+Because mappings are just table entries, the same physical page can appear in many address spaces. Shared libraries are mapped into every process that uses them, with one physical copy of the code. Shared memory segments let processes communicate through common pages at memory speed. Memory-mapped files let a database treat a file as an array and let the kernel handle caching and writeback.
+
+Virtual memory also underpins guard pages that catch stack overflow, address space layout randomisation that maps libraries and stacks at unpredictable addresses to frustrate exploits, and the non-executable bit that stops injected data from running as code. In virtualised systems the whole scheme recurses: the guest operating system manages its page tables while the hypervisor adds a second level of translation, with hardware support — nested page tables, or EPT on Intel — to keep it fast.
+
+## Practical consequences for programmers
+
+A few rules of thumb follow directly. Access memory sequentially where possible: it is friendly to caches, prefetchers, and TLB reach alike. Be aware that first-touch costs are real; allocating a huge buffer is nearly free, but touching every page of it is not, which matters for latency-sensitive services that pre-fault their memory at startup. Fork is cheap until pages are written, so copy-on-write rewards designs that fork before mutating large state. And when a system slows mysteriously under memory pressure, check major faults and swap activity before blaming the CPU: the machine may be spending its life waiting on the disk, one four-kilobyte page at a time.
+
+## Key takeaways
+
+- Virtual memory gives each process a private, contiguous virtual address space, translated to physical memory by hardware on every access.
+- Translation works in pages, typically four kilobytes, with permission, accessed, dirty, and present bits in each page table entry.
+- Multi-level page tables map a huge sparse space compactly, and the TLB caches translations so the common case costs almost nothing.
+- Page faults are usually routine: demand paging, copy-on-write, stack growth, and memory-mapped files all rely on them; only unsatisfiable faults kill the process.
+- Under memory pressure the kernel evicts cold pages, writes dirty anonymous pages to swap, and approximates least-recently-used replacement; thrashing follows when working sets exceed RAM.
+- Indirection enables shared libraries, shared memory, guard pages, ASLR, and nested translation for virtual machines.
+- Sequential access, TLB reach, and first-touch costs are the practical levers programmers actually control.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert page, frame and memory sizes between units'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Calculate TLB hit rates and memory usage percentages'}, {name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Decode timestamps in memory and fault logs'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare memory layout changes between code versions'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate random access patterns for paging experiments'}]} />

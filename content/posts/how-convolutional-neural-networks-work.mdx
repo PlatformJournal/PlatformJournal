@@ -1,0 +1,88 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Show a photo to a convolutional neural network and it can tell you, in milliseconds, whether it contains a cat, a car, or a tumour. The network never sees the photo the way you do. It sees a grid of numbers, and it applies the same small pattern-detectors at every position in that grid, stacking layer upon layer until edges become textures, textures become parts, and parts become objects. That single design — shared local filters, stacked hierarchically — is why CNNs dominated computer vision for a decade and still power much of it today.
+
+This article explains how convolutional networks actually see: what convolution computes, why weight sharing and pooling matter, how training shapes the filters, and how architectures from LeNet to ResNet evolved. It also covers where CNNs now stand relative to vision transformers.
+
+## Why ordinary neural networks fail on images
+
+Feed a 224 by 224 colour image into a fully connected network and the first layer alone needs about 150,000 inputs per neuron. A thousand neurons means 150 million weights before the network has learned anything, and every weight is specific to one pixel position. A cat in the top-left corner and the same cat in the bottom-right would need entirely separate detectors. The network has no notion that nearby pixels are related, or that a pattern is the same pattern wherever it appears.
+
+Images have structure that a good architecture should bake in. Features are local: an eye is a small arrangement of pixels, not a global one. Features are translation-invariant: an edge detector useful in one corner is useful everywhere. And meaning is hierarchical: edges compose into corners and textures, which compose into eyes and wheels, which compose into faces and cars. Convolution encodes all three priors directly.
+
+## Convolution: sliding a small filter everywhere
+
+A convolutional layer holds a set of filters (also called kernels), each typically 3 by 3 or 5 by 5, spanning all input channels. The filter slides across the image; at each position it computes a dot product between its weights and the patch of pixels beneath it, producing one number. The grid of results is a feature map: a map of where that pattern occurs. A filter tuned to vertical edges produces high values wherever vertical edges appear and near zero elsewhere. A layer with 64 filters produces 64 feature maps, each answering a different question about every location.
+
+Three settings shape the output. Stride is the step size of the slide; stride 2 halves the spatial resolution. Padding adds a border of zeros so edge pixels get full treatment and the output size is preserved. Dilation spreads the filter's taps apart, widening the field of view without adding weights. The arithmetic is identical to the cross-correlation used in signal processing, and modern frameworks implement it as highly optimised matrix multiplication on GPUs.
+
+```python
+# One output pixel of a convolution, conceptually
+def conv_at(image, kernel, x, y):
+    total = 0.0
+    for dy in range(3):
+        for dx in range(3):
+            total += image[y + dy][x + dx] * kernel[dy][dx]
+    return total  # repeat for every position, sharing the same kernel
+```
+
+The parameter savings are dramatic. A 3 by 3 filter over 64 input channels has 576 weights, and it is applied at every position. A whole layer of 128 such filters has under 74,000 weights — compared with the hundreds of millions a fully connected layer would need for the same image. Weight sharing is also a form of regularisation: each filter is trained by every patch in every training image, so it sees enormous amounts of data.
+
+<Callout title="Weight sharing is the whole trick">
+One small filter, applied everywhere, means the network learns "what does an edge look like" once, not once per pixel position. Fewer parameters, more training signal per parameter, and built-in translation invariance all follow from that single decision.
+</Callout>
+
+## Non-linearity and pooling
+
+After convolution comes a non-linear activation, almost always ReLU, which zeroes negative values. Without it, stacked convolutions would collapse into a single linear operation and could never represent complex patterns. ReLU also creates sparsity: each feature map fires only where its pattern is present.
+
+Pooling then shrinks the feature maps. Max pooling over 2 by 2 windows keeps the strongest response in each neighbourhood and discards the rest, halving width and height. This gives small amounts of translation invariance — the exact pixel position of an edge matters less — and it grows the receptive field, the region of the original image influencing each neuron. Early layers see tiny patches and detect edges; after several rounds of convolution and pooling, a neuron's receptive field may cover most of the image and it can respond to whole objects. Modern architectures often replace pooling with strided convolutions, letting the network learn how to downsample, and use global average pooling at the end to collapse each final feature map to one number before classification.
+
+## The hierarchy the network learns
+
+Nobody programmes the filters. Training with backpropagation and gradient descent shapes them from random noise into a hierarchy that researchers have visualised many times. First-layer filters converge to edge and colour-blob detectors strikingly similar to Gabor filters and to neurons in the visual cortex. Second-layer filters combine edges into corners, curves, and simple textures. Middle layers respond to object parts: eyes, wheels, window frames, fur patterns. Final layers respond to whole categories, with individual neurons firing for faces, buildings, or specific dog breeds. The network discovers the compositional structure of the visual world because the architecture makes that structure the easiest thing to represent.
+
+Batch normalisation, which standardises each channel's activations during training, made deep stacks of these layers trainable in practice, and residual connections — adding a layer's input to its output — let networks grow to hundreds of layers without gradients vanishing. ResNet, introduced in 2015, used residual blocks to train networks over 150 layers deep and won ImageNet decisively; the residual idea now appears in transformers as well.
+
+## A short history of architectures
+
+LeNet-5 (1998) read handwritten digits on bank cheques with convolution, pooling, and fully connected layers — the blueprint in miniature. AlexNet (2012) scaled the idea up with GPUs, ReLU, and dropout, and cut ImageNet error so dramatically that it ignited the deep learning era. VGG showed that stacks of small 3 by 3 filters beat fewer large ones. GoogLeNet/Inception ran multiple filter sizes in parallel. ResNet added skip connections. EfficientNet systematically scaled depth, width, and resolution together. ConvNeXt (2022) modernised the CNN with transformer-inspired design choices and matched vision transformers on ImageNet, proving the convolution prior was never the limitation — the training recipe was.
+
+| Architecture | Year | Key idea |
+| --- | --- | --- |
+| LeNet-5 | 1998 | Convolution plus pooling blueprint |
+| AlexNet | 2012 | GPU training, ReLU, dropout |
+| VGG | 2014 | Deep stacks of 3 by 3 filters |
+| ResNet | 2015 | Residual skip connections |
+| EfficientNet | 2019 | Compound scaling of depth, width, resolution |
+| ConvNeXt | 2022 | Modernised CNN matching transformers |
+
+## Beyond classification
+
+Classification — one label per image — is only the starting point. Object detection networks such as YOLO and Faster R-CNN predict bounding boxes and labels for many objects at once, reusing convolutional feature maps at several scales so small and large objects are both found. Semantic segmentation labels every pixel, using encoder-decoder designs like U-Net, which is standard in medical imaging; skip connections carry fine spatial detail from early layers to the decoder. Instance segmentation, pose estimation, depth prediction, image super-resolution, and video understanding all build on the same convolutional backbone, fine-tuned from weights pretrained on ImageNet or larger datasets. Transfer learning is the practical superpower: a backbone that already knows edges, textures, and shapes adapts to a new task with a few thousand labelled examples instead of millions.
+
+## Training realities
+
+CNNs are data-hungry and prone to memorising. Data augmentation — random crops, flips, colour jitter, mixup — manufactures variety and is worth several points of accuracy. Weight decay, dropout, and label smoothing regularise. Optimisers such as SGD with momentum or AdamW, with cosine learning-rate schedules, run for tens to hundreds of epochs. Mixed-precision training on GPUs and tensor cores makes this tractable; a ResNet-50 trains on ImageNet in hours on modern hardware, where AlexNet took days on two GTX 580s in 2012.
+
+## CNNs versus vision transformers
+
+Vision transformers split the image into patches and let self-attention relate every patch to every other, learning spatial structure from data rather than having it built in. With enough data they match or beat CNNs, and they scale beautifully. But CNNs retain advantages: they train well on smaller datasets, their inductive biases help on medical and industrial imagery, they are efficient at high resolution, and decades of deployment tooling exist for them. In practice the boundary has blurred — hybrid models combine convolutional stems with attention, and ConvNeXt borrows transformer training tricks. The lasting lesson of CNNs is broader than vision: build the structure of the problem into the architecture, and learning becomes dramatically more sample-efficient.
+
+## What a forward pass costs
+
+It is worth appreciating the arithmetic. A single 3 by 3 convolution producing a 56 by 56 feature map with 64 output channels from 64 input channels performs roughly 115 million multiply-add operations — for one layer of one image. A ResNet-50 totals about 4 billion operations per image, which sounds enormous until you remember that a modern GPU performs tens of trillions per second and that convolution maps perfectly onto its parallel hardware. Inference optimisations exploit structure further: quantising weights and activations to 8-bit integers roughly quadruples throughput on supporting hardware with minimal accuracy loss, and pruning removes filters that contribute little. This efficiency story is why CNNs run in real time on phones for face unlock, photo search, and augmented reality, using dedicated neural accelerators that are, at heart, convolution machines.
+
+Understanding the receptive field also explains design choices you will meet in practice. If objects in your images are large, the network needs enough downsampling for final neurons to see whole objects; if they are tiny, aggressive pooling destroys them before they are recognised, which is why detection networks keep high-resolution feature maps and combine multiple scales. Input resolution, stride pattern, and filter sizes are not arbitrary knobs — they decide what sizes of pattern the network can represent at each depth.
+
+## Key takeaways
+
+- Convolution applies small shared filters at every position, encoding locality and translation invariance while using far fewer parameters than fully connected layers.
+- Each filter produces a feature map showing where its pattern occurs; layers stack edges into textures, parts, and objects.
+- ReLU non-linearity, pooling or strided downsampling, batch normalisation, and residual connections make deep CNNs trainable.
+- Filters are learned, not designed, and reliably converge to edge detectors first and object detectors last.
+- The same backbone powers detection, segmentation, pose estimation, and medical imaging through transfer learning.
+- Vision transformers compete at large scale, but CNNs remain efficient and data-frugal, and modern designs blend both.
+
+<ToolLinks tools={[{name:'Image Compressor',url:'https://meridianparagon.com/image-compressor',note:'Shrink training and test images before feeding a vision pipeline.'},{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Estimate dataset and feature-map memory footprints.'},{name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Compute accuracy, error-rate, and improvement percentages.'},{name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Pick random seeds and sample indices for augmentation experiments.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Inspect model configuration and detection output JSON.'}]} />

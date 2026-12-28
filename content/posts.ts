@@ -1,3 +1,15 @@
+import CpuExecution from './posts/how-cpus-execute-instructions.mdx';
+import VirtualMemory from './posts/how-virtual-memory-works.mdx';
+import LoadBalancers from './posts/how-load-balancers-work.mdx';
+import RateLimiting from './posts/how-rate-limiting-works.mdx';
+import FileSystems from './posts/how-file-systems-work.mdx';
+import LsmTrees from './posts/how-lsm-trees-work.mdx';
+import Cnns from './posts/how-convolutional-neural-networks-work.mdx';
+import LoraFineTuning from './posts/how-lora-fine-tuning-works.mdx';
+import WebAssemblyPost from './posts/how-webassembly-works.mdx';
+import GrpcPost from './posts/how-grpc-works.mdx';
+import PasskeysWebAuthn from './posts/how-passkeys-webauthn-work.mdx';
+import DistributedTracing from './posts/how-distributed-tracing-works.mdx';
 import RaftConsensus from './posts/how-raft-consensus-works.mdx';
 import JsEventLoop from './posts/how-javascript-event-loop-works.mdx';
 import HowGraphQLWorks from './posts/how-graphql-works.mdx';
@@ -64,6 +76,90 @@ export type Post = {
 // with a local cover image in public/images/ and five verified tool links at
 // the end of the MDX (see components/ToolLinks.tsx).
 export const posts: Post[] = [
+  {
+    slug: 'how-cpus-execute-instructions', tags: ['CPU', 'Computer Architecture', 'Performance', 'Caches'],
+    title: 'How CPUs Execute Instructions: Pipelines, Caches and Speculation',
+    description: 'Fetch, decode, out-of-order execution, branch prediction and cache hierarchy: what really happens between your code and silicon.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 13, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-cpus-execute-instructions.jpg', popular: 93, Content: CpuExecution,
+  },
+  {
+    slug: 'how-virtual-memory-works', tags: ['Virtual Memory', 'Operating Systems', 'Linux', 'Memory'],
+    title: 'How Virtual Memory Works: Pages, TLBs and Page Faults',
+    description: 'Page tables, TLBs, demand paging and copy-on-write: how every process gets its own private address space.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 12, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-virtual-memory-works.jpg', popular: 90, Content: VirtualMemory,
+  },
+  {
+    slug: 'how-load-balancers-work', tags: ['Load Balancing', 'Networking', 'High Availability', 'DevOps'],
+    title: 'How Load Balancers Work: Algorithms, Health Checks and Sticky Sessions',
+    description: 'Round robin to least connections, L4 versus L7, health checks and connection draining: distributing traffic without dropping it.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 11, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-load-balancers-work.jpg', popular: 92, Content: LoadBalancers,
+  },
+  {
+    slug: 'how-rate-limiting-works', tags: ['Rate Limiting', 'APIs', 'Web Development', 'Security'],
+    title: 'How Rate Limiting Works: Token Buckets, Windows and Fairness',
+    description: 'Token buckets, sliding windows, distributed counters and 429 responses: protecting APIs while staying fair to good clients.',
+    category: 'Web Development', date: '2026-12-28', readTime: 12, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-rate-limiting-works.jpg', popular: 91, Content: RateLimiting,
+  },
+  {
+    slug: 'how-file-systems-work', tags: ['File Systems', 'Operating Systems', 'Storage', 'Linux'],
+    title: 'How File Systems Work: Inodes, Journals and Crash Recovery',
+    description: 'Inodes, directory entries, journaling and copy-on-write: how files survive crashes and why fsync matters.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 13, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-file-systems-work.jpg', popular: 89, Content: FileSystems,
+  },
+  {
+    slug: 'how-lsm-trees-work', tags: ['LSM Trees', 'Databases', 'RocksDB', 'Storage Engines'],
+    title: 'How LSM Trees Work: The Storage Engine Behind RocksDB and Cassandra',
+    description: 'Memtables, SSTables, compaction and bloom filters: trading read cost for blazing sequential writes.',
+    category: 'Data & Databases', date: '2026-12-28', readTime: 11, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-lsm-trees-work.jpg', popular: 90, Content: LsmTrees,
+  },
+  {
+    slug: 'how-convolutional-neural-networks-work', tags: ['CNN', 'Computer Vision', 'Deep Learning', 'AI'],
+    title: 'How Convolutional Neural Networks See Images',
+    description: 'Convolutions, pooling, receptive fields and residual connections: the architecture that taught machines to see.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 11, author: 'Alex Morgan',
+    authorInitials: 'AM', image: '/images/how-convolutional-neural-networks-work.jpg', popular: 94, Content: Cnns,
+  },
+  {
+    slug: 'how-lora-fine-tuning-works', tags: ['LoRA', 'Fine-Tuning', 'LLMs', 'AI'],
+    title: 'How LoRA Fine-Tuning Works: Adapting LLMs Cheaply',
+    description: 'Low-rank adapters, rank and alpha, QLoRA and merging: specialising a large model on a single GPU.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 10, author: 'Alex Morgan',
+    authorInitials: 'AM', image: '/images/how-lora-fine-tuning-works.jpg', popular: 95, Content: LoraFineTuning,
+  },
+  {
+    slug: 'how-webassembly-works', tags: ['WebAssembly', 'Wasm', 'Programming', 'Web Development'],
+    title: 'How WebAssembly Works: Near-Native Speed in the Browser',
+    description: 'Stack machine bytecode, linear memory, WASI and component model: compiled languages running safely on the web.',
+    category: 'Programming', date: '2026-12-28', readTime: 11, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/how-webassembly-works.jpg', popular: 92, Content: WebAssemblyPost,
+  },
+  {
+    slug: 'how-grpc-works', tags: ['gRPC', 'APIs', 'Microservices', 'Protocol Buffers'],
+    title: 'How gRPC Works: Protocol Buffers, Streaming and Deadlines',
+    description: 'HTTP/2 transport, protobuf schemas, four streaming modes and deadline propagation for service-to-service calls.',
+    category: 'Web Development', date: '2026-12-28', readTime: 11, author: 'Jon Bell',
+    authorInitials: 'JB', image: '/images/how-grpc-works.jpg', popular: 91, Content: GrpcPost,
+  },
+  {
+    slug: 'how-passkeys-webauthn-work', tags: ['Passkeys', 'WebAuthn', 'Authentication', 'Security'],
+    title: 'How Passkeys and WebAuthn Work: Passwordless Login, Explained',
+    description: 'Public-key credentials, attestation, synced passkeys and phishing resistance: login without shared secrets.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 11, author: 'Sara Kim',
+    authorInitials: 'SK', image: '/images/how-passkeys-webauthn-work.jpg', popular: 96, Content: PasskeysWebAuthn,
+  },
+  {
+    slug: 'how-distributed-tracing-works', tags: ['Tracing', 'OpenTelemetry', 'Observability', 'Microservices'],
+    title: 'How Distributed Tracing Works: Spans, Context and OpenTelemetry',
+    description: 'Trace context propagation, sampling strategies and span design: following one request across fifty services.',
+    category: 'Systems & DevOps', date: '2026-12-28', readTime: 11, author: 'Maya Chen',
+    authorInitials: 'MC', image: '/images/how-distributed-tracing-works.jpg', popular: 90, Content: DistributedTracing,
+  },
   {
     slug: 'how-raft-consensus-works', tags: ['Raft', 'Consensus', 'Distributed Systems', 'etcd'],
     title: 'How Raft Consensus Works: Leaders, Logs and Majorities',

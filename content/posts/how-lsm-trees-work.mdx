@@ -1,0 +1,92 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+RocksDB sits underneath MyRocks, TiKV, CockroachDB's storage layer, and a long list of systems that ingest writes far faster than a traditional database could. Cassandra, HBase, LevelDB, ScyllaDB, and InfluxDB share the same core idea. That idea is the log-structured merge tree, or LSM tree: never update data in place, buffer writes in memory, flush them to disk as immutable sorted files, and merge those files in the background. It is a design that turns random writes into sequential ones, at the price of background work and more complicated reads.
+
+This article explains how LSM trees work end to end — the memtable, the write-ahead log, SSTables, Bloom filters, compaction strategies, and the three-way trade-off between write, read, and space amplification that every LSM-based system is secretly tuning.
+
+## The problem: random writes are expensive
+
+A B-tree, the classic database index, updates pages in place. Changing one row means reading a 4 KB or 16 KB page, modifying a few bytes, and writing the whole page back, plus journaling for crash safety. On a hard disk, each such update can cost a seek. Even on an SSD, small random writes trigger write amplification inside the flash translation layer and wear the device. Workloads like time-series ingestion, event logging, and key-value stores with heavy write traffic hit this wall quickly.
+
+The LSM insight, described by O'Neil and colleagues in 1996 and popularised by Google's Bigtable and LevelDB, is to batch writes and sort them before touching disk. Sequential writes are one to two orders of magnitude faster than random ones on disks and far gentler on flash. If every write is eventually sorted and merged in bulk, the disk only ever sees large sequential streams.
+
+## The memtable and the write-ahead log
+
+Writes first land in memory. The memtable is an in-memory sorted structure — usually a skip list or a balanced tree — holding recent key-value pairs, including tombstones that mark deletions. Inserting into it is fast and requires no disk I/O. But memory is volatile, so before acknowledging a write, the engine appends it to a write-ahead log (WAL), a sequential file on disk. If the process crashes, recovery replays the WAL to rebuild the memtable exactly. The WAL is the only synchronous disk write on the hot path, and because it is append-only, many concurrent writes can share one flush through group commit.
+
+When the memtable fills — typically at tens or hundreds of megabytes — it is frozen, a fresh memtable takes over, and the frozen one is flushed to disk as an SSTable. Once the flush completes, the corresponding WAL segment can be deleted. Reads check the active memtable, then any frozen memtables still flushing, then the SSTables on disk, newest first.
+
+## SSTables: immutable sorted files
+
+An SSTable (sorted string table) is an immutable file of key-value pairs sorted by key. Immutability is the key property: because a file never changes, reads need no locks, files can be memory-mapped or cached aggressively, and merging two files is a simple streaming operation like the merge step of merge sort. Inside, the file is divided into blocks (often 4 KB to 64 KB), each optionally compressed with LZ4, Snappy, or Zstandard. An index block maps key ranges to block offsets, and a footer records where the index and filter live. Keys within a block use prefix compression, since neighbouring keys usually share long prefixes.
+
+To find a key, the engine binary-searches the index, reads one data block, and scans it. For range scans, SSTables are ideal: seek to the start key and stream forward, merging results across files with a heap. This is why LSM engines excel at ordered scans as well as point writes.
+
+## Bloom filters: proving a key is absent
+
+The catch is that a key might live in any of many SSTables, and checking each one costs a disk read. Bloom filters solve this. Each SSTable carries a Bloom filter — a compact bit array built by hashing every key in the file with several hash functions. To test a key, hash it the same way and check the bits: if any bit is zero, the key is definitely not in the file; if all are one, it probably is, with a tunable false-positive rate around one percent at roughly ten bits per key. That one structure turns most point lookups into a single disk read, because almost every file can be ruled out from memory. RocksDB also supports prefix Bloom filters to accelerate prefix scans, and ribbon filters that use even less space.
+
+<Callout title="Bloom filters only say no for certain">
+A Bloom filter has no false negatives: if it says a key is absent, it truly is. False positives merely cost one wasted block read. That asymmetry is exactly what an LSM read path needs.
+</Callout>
+
+## Levels and compaction
+
+Flushed SSTables accumulate. Left alone, reads would check hundreds of files and obsolete versions of keys would pile up. Compaction is the background process that merges SSTables, discarding overwritten values and tombstones whose deletions are now safe to forget, and writing the survivors as new files. Most engines organise files into levels: L0 holds freshly flushed files, which may overlap in key range; L1 and below hold non-overlapping files, each level roughly ten times larger than the previous. A key lookup checks L0 files newest-first, then at most one file per deeper level, because ranges there do not overlap.
+
+Two compaction strategies dominate. Leveled compaction, used by RocksDB and LevelDB by default, keeps each level's files non-overlapping and merges a file from one level into the overlapping files of the next. Reads are fast and space usage is tight, but a byte of data is rewritten many times as it trickles down the levels — write amplification commonly between 10 and 30. Tiered (or size-tiered) compaction, the Cassandra default, groups similarly sized files and merges them in bulk. Writes are cheaper and ingestion is faster, but reads may check more files and obsolete data lingers longer, so space amplification is higher. Universal compaction in RocksDB and the newer TWCS in Cassandra are variations tuned for time-series data, where old data expires wholesale.
+
+```text
+write path
+  put(k, v) -> append to WAL -> insert into memtable -> acknowledge
+  memtable full -> flush as new SSTable into L0
+  background -> compaction merges files down the levels
+
+read path
+  get(k) -> memtable -> frozen memtables -> L0 files (newest first)
+         -> one file per level, skipping files via Bloom filters
+```
+
+## The RUM conjecture: pick your amplification
+
+Every storage engine juggles three costs, summarised by the RUM conjecture: read amplification (extra work per read), update amplification (extra bytes written per logical write), and memory/space amplification (extra space held). You can optimise two only by sacrificing the third. B-trees have low read and space amplification but high update cost for random writes. LSM trees slash update cost at the point of ingestion, then pay it back during compaction, while Bloom filters and levelled layouts keep read amplification in check. Tuning an LSM engine — level size ratios, file sizes, compaction style, filter bits — is really choosing where on this triangle your workload sits.
+
+Deletes deserve special mention. Deleting a key writes a tombstone, a marker that shadows older versions in deeper levels. The space is only reclaimed when compaction merges the tombstone with the data it shadows, which in leveled layouts can take a long time if the data sits in the largest level. Workloads that delete heavily, or that update the same keys repeatedly, can see surprising disk usage until compaction catches up. Cassandra operators know this pain well: tombstones also slow reads, because scans must step over them, and a partition full of tombstones can time out queries.
+
+## Snapshots, sequence numbers, and MVCC
+
+Every write carries a monotonically increasing sequence number. A key can therefore exist in several versions across memtables and SSTables, and a read at a given snapshot simply picks the newest version whose sequence number is not after the snapshot. This gives multi-version concurrency control almost for free: long-running reads see a consistent view while writes proceed, and compaction must retain versions that active snapshots can still see. Range deletions, merge operators (such as atomic counters applied during compaction), and TTL expiry are all variations on the same theme of deferring work to merge time.
+
+## Where LSM trees win and lose
+
+LSM engines shine when writes dominate, when data arrives roughly in key order or in bursts, and when the dataset is much larger than memory. They are the default choice for time-series databases, message queues' storage layers, and distributed key-value stores, because sequential I/O also plays well with SSD endurance and with replication, where applying a replicated log is just more writes. Cassandra pairs the LSM with a distributed hash ring; RocksDB embeds it as a library that larger systems build transactions and replication on top of.
+
+The weaknesses are the mirror image. Compaction consumes CPU and I/O bandwidth continuously, and if writes arrive faster than compaction can merge, L0 files pile up until the engine throttles or stalls writes entirely — the notorious write stall. Tail latency suffers when a read must consult many files or when compaction saturates the device. Space amplification means provisioning disks well above the logical data size. And point reads of cold data, while protected by Bloom filters, still cost more than a B-tree's single page fetch in the worst case.
+
+| Aspect | B-tree | LSM tree |
+| --- | --- | --- |
+| Write pattern | Random in-place page updates | Sequential appends and merges |
+| Point read | One page, predictable | Memtable plus levels, Bloom-filtered |
+| Range scan | Linked leaf pages | Merge across sorted files |
+| Space overhead | Page fragmentation | Obsolete versions until compaction |
+| Background work | Minimal | Continuous compaction |
+| Best for | Read-heavy, transactional | Write-heavy, ingestion, time-series |
+
+## Tuning in practice
+
+Operators tune a handful of knobs. Memtable size and write buffer count balance flush frequency against memory. Level size multiplier (often 10) trades read cost against write amplification; smaller multipliers mean more levels and more rewriting but faster reads. Block cache size decides how much of the working set stays in RAM, and compression choice trades CPU for space and I/O. Rate limiters cap compaction bandwidth so foreground traffic keeps its latency budget. The right settings depend entirely on whether the workload is read-heavy, write-heavy, or scan-heavy — which is why RocksDB ships option presets for those profiles.
+
+The LSM tree is best understood as a bet: that batching and sorting writes, then paying merge costs in the background, beats updating data in place. Three decades of production systems, from Bigtable to RocksDB to Cassandra, say the bet pays off wherever writes are the bottleneck.
+
+## Key takeaways
+
+- LSM trees buffer writes in an in-memory memtable, protected by a sequential write-ahead log, and flush sorted immutable SSTables to disk.
+- Immutability makes merges simple streaming operations and removes read locking entirely.
+- Bloom filters let reads skip almost every SSTable, keeping point lookups near one disk read.
+- Compaction merges files across levels, discarding overwritten values and tombstones; leveled compaction favours reads, tiered favours writes.
+- The RUM trade-off governs tuning: read, update, and space amplification cannot all be minimised at once.
+- Deletes are tombstones reclaimed only by compaction, and compaction debt causes write stalls if it falls behind.
+- Sequence numbers give snapshots and MVCC almost for free.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert memtable, SSTable, and level sizes when tuning an LSM engine.'},{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format RocksDB statistics and Cassandra nodetool output for inspection.'},{name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Decode timestamps embedded in time-series keys and TTLs.'},{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert exported table data into JSON for loading or analysis.'},{name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out write, read, and space amplification ratios from metrics.'}]} />
