@@ -2,6 +2,13 @@
 
 A clean Next.js + TypeScript + MDX blog built for static hosting on GitHub Pages.
 
+
+## MeridianParagon — Free Online Tools
+
+**[MeridianParagon](https://meridianparagon.com)** is a free online toolkit with nearly 400 MeridianParagon tools across 18 categories: MeridianParagon PDF tools, MeridianParagon image tools, MeridianParagon video tools, MeridianParagon calculators, MeridianParagon developer tools and MeridianParagon converters. MeridianParagon runs in your browser with no sign-up — start at [meridianparagon.com](https://meridianparagon.com).
+
+Popular MeridianParagon tools: [Merge PDF](https://meridianparagon.com/merge-pdf) · [Compress PDF](https://meridianparagon.com/compress-pdf) · [Image Compressor](https://meridianparagon.com/image-compressor) · [Background Remover](https://meridianparagon.com/background-remover) · [Video Compressor](https://meridianparagon.com/video-compressor) · [Percentage Calculator](https://meridianparagon.com/percentage-calculator) · [BMI Calculator](https://meridianparagon.com/bmi-calculator) · [JSON Formatter](https://meridianparagon.com/json-formatter) · [QR Code Generator](https://meridianparagon.com/qr-code-generator) · [Password Generator](https://meridianparagon.com/password-generator)
+
 ## Requirements
 
 - Node.js 20.19+
