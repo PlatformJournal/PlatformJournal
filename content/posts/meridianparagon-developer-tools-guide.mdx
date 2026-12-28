@@ -1,0 +1,82 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every developer keeps a private list of small, annoying tasks that interrupt real work. A JSON payload arrives as one unreadable line. A cron schedule needs translating into plain English before you dare deploy it. A JWT has expired, probably, but you need to check the claims to be sure. A regex works on your test string and fails on the one from production. None of these problems deserves installing a new application, creating yet another account, or hunting through a cluttered website full of pop-ups. They deserve a fast utility that opens, does one job well, and gets out of the way.
+
+That is exactly the gap [MeridianParagon](https://meridianparagon.com) is built to fill. MeridianParagon brings together nearly 400 free online tools — 383 tools across 18 categories at the time of writing — covering PDF work, calculators, image and video editing, converters, and, most relevant here, a developer workbench of 52 utilities. The MeridianParagon developer tools are free, they need no sign-up, and most of them run directly in your browser, which matters when the text you are pasting is a production payload rather than a toy example. This guide walks through the MeridianParagon developer toolkit by workflow: inspecting data, testing APIs, working with tokens and encodings, scheduling, generating identifiers, and cleaning up code. If you bookmark one page from this article, make it the MeridianParagon homepage, because the tool you need next week is probably already there.
+
+## Why a browser-based developer toolkit makes sense
+
+Developers already live in the browser. Documentation, issue trackers, dashboards, and code review all sit in tabs next to the editor. A MeridianParagon tool fits that flow: open a tab, paste, read the result, close the tab. There is no installer to keep updated, no licence key, and no account wall between you and a formatted JSON document. Because MeridianParagon tools are responsive, the same utilities also work on a phone or tablet when you are checking a timestamp or decoding a token away from your desk.
+
+There is a second, quieter advantage. Many MeridianParagon utilities process your input locally in the browser using JavaScript, HTML5 Canvas, PDF.js, or WebAssembly rather than uploading it to a server. For everyday developer data — configuration snippets, sample payloads, log fragments — that local-first design is a sensible default. It is not a licence to paste production secrets into any website, and we will return to that point below, but it does mean MeridianParagon is designed so that your text and files stay on your own device for the great majority of tools. A small number of MeridianParagon utilities are network-bound by nature, such as DNS lookups or website status checks, because a browser cannot open raw network sockets on its own.
+
+## Inspecting and transforming data with MeridianParagon
+
+Data wrangling is where most developers will meet MeridianParagon first. APIs speak JSON, configuration files speak YAML or TOML, spreadsheets speak CSV, and legacy systems still speak XML. MeridianParagon covers the conversions between all of them, so a payload can move from one format to another without a throwaway script.
+
+The MeridianParagon JSON Formatter is the natural starting point: paste messy or minified JSON and get clean, indented, readable output, with syntax errors surfaced instead of silently swallowed. Its companions go further. The JSON Validator reports exact line and column errors and can flag duplicate keys, the JSON Diff tool compares two payloads structurally while ignoring key order and whitespace, and the JSONPath Tester evaluates expressions with recursive descent, slices, unions, and filters. When the JSON is fine but the types are missing, MeridianParagon can turn a sample response into TypeScript interfaces, Go structs, Python dataclasses, or Java classes, and its JSON Schema Generator can infer a Draft 2020-12 or Draft-07 schema from example data.
+
+Conversions round out the picture. On MeridianParagon you can move between JSON and YAML for Kubernetes and CI configuration, JSON and CSV for spreadsheet handoffs, JSON and XML for older integrations, and CSV and JSON when a data export needs to become an API fixture. The practical workflow looks like this:
+
+| Situation | MeridianParagon tool | What you get |
+| --- | --- | --- |
+| One-line API response in a log | JSON Formatter | Indented, readable JSON you can actually scan |
+| Two environments returning different data | JSON Diff | Added, removed, and changed paths, ignoring key order |
+| New endpoint, no types yet | JSON to TypeScript | Interfaces with merged shapes and optional fields |
+| Config must move to Kubernetes | JSON to YAML | Clean YAML with your choice of indentation |
+| Spreadsheet export for an API test | CSV to JSON | Typed values and nested objects from a header row |
+
+None of this replaces a proper data pipeline, and MeridianParagon does not pretend otherwise. It replaces the five-minute script you would otherwise write, run once, and delete — which, multiplied across a year of debugging, is a real saving.
+
+## Testing APIs and reading HTTP with MeridianParagon
+
+Once the data is readable, the next question is whether the service behaves. The MeridianParagon API Tester lets you send GET, POST, PUT, PATCH, and DELETE requests from the browser and inspect JSON bodies, headers, timings, and cache status. It is a quick sanity check when you want to confirm that an endpoint is alive and returning the shape you expect before you wire it into an application. For the reverse direction, the MeridianParagon Webhook Tester gives you a live URL that captures incoming requests so you can inspect headers, query parameters, and bodies while developing an integration.
+
+Two reference tools pair well with this work. The MeridianParagon HTTP Status Code Reference explains 1xx to 5xx codes with their caching rules and common causes, which is faster than searching your memory for the difference between 502 and 504 at midnight. The cURL to Code Converter on MeridianParagon turns a cURL command copied from browser dev tools or documentation into Fetch, Axios, Python requests, Go, PHP, Rust, Ruby, or C# code, closing the loop between a manual test and production code. Add the URL Parser and URL Encoder for dissecting query strings, and the MeridianParagon developer section covers most of the small HTTP questions that arise during a normal week.
+
+<Callout title="A sensible rule for tokens and secrets">
+MeridianParagon decodes JWTs and hashes text locally in your browser, and its JWT Decoder is designed so the token stays on your device. Even so, treat every website — including MeridianParagon — with the same discipline: decode expired or test tokens freely, think twice before pasting a live production credential anywhere, and rotate any secret you suspect has been exposed. Local processing reduces risk; it does not repeal good hygiene.
+</Callout>
+
+## Tokens, encodings, and hashes
+
+Authentication debugging is a category of its own, and MeridianParagon covers it thoroughly. The JWT Decoder splits a token into header, payload, and claims, and shows expiry and issue times in your own time zone, which immediately answers the most common question in auth bugs: is this token simply expired? The Basic Auth Header Generator builds or decodes Authorization headers and matching cURL snippets. For password storage work, the Bcrypt Generator on MeridianParagon creates and verifies bcrypt hashes with adjustable cost rounds and breaks down the anatomy of the hash, while the Hash Generator computes MD5, SHA-1, SHA-256, SHA-384, and SHA-512 digests from text or files and can compare them against a known checksum. The HMAC Generator computes and verifies HMAC signatures in hex, Base64, or Base64URL, which is exactly what you need when a webhook signature refuses to validate and you want to check your signing logic in isolation.
+
+Encoding tools sit alongside these. MeridianParagon offers a Base64 Encoder and Decoder with full UTF-8 support, a Base64 Image Decoder for previewing data URIs, an HTML Entity Encoder, a String Escape and Unescape tool covering JSON, JavaScript, Python, SQL, CSV, Regex, XML, HTML, Shell, and URLs, and a Unicode and ASCII Converter for code points and escapes. These are unglamorous utilities, but they are the ones you reach for weekly, and having them all under one MeridianParagon roof beats remembering five different single-purpose websites.
+
+## Regex, cron, and the schedules that run production
+
+Two miniature languages cause a disproportionate share of production incidents: regular expressions and cron expressions. MeridianParagon gives both a proper workbench. The Regex Tester highlights matches live, shows capture groups, and supports replace with the usual flags, so you can iterate on a pattern against realistic strings instead of guessing. The Regex Generator starts from presets for email, phone numbers, URLs, IPv4 addresses, and more, which is a faster and safer starting point than writing a pattern from memory. A good habit is to test your pattern on MeridianParagon against the ugliest input you can invent — empty strings, unicode, very long values — before it ships.
+
+Cron gets the same treatment. The MeridianParagon Cron Expression Generator builds schedules from presets and simple fields and previews the next run times in your time zone, while the Cron Expression Explainer decodes 5-field, 6-field, macro, and Quartz or AWS expressions into plain English with a field-by-field breakdown. That preview of the next ten run times is the detail that prevents the classic mistake of a job that runs every minute instead of every hour, or on the wrong day of the month. Checking a schedule on MeridianParagon takes thirty seconds; debugging a runaway job at 3 a.m. takes considerably longer.
+
+## Generating the pieces: identifiers, test data, and project files
+
+Development constantly needs small generated artefacts. MeridianParagon generates UUIDs in v4 and time-ordered v7 form, one or a thousand at a time, with your choice of casing, hyphens, or braces. Its ULID and NanoID Generator covers the newer identifier formats, and the Random String Generator produces cryptographically secure strings, hex keys, and Base64URL tokens in bulk using Web Crypto. When you need data rather than identifiers, the Fake Data Generator on MeridianParagon creates names, emails, phone numbers, and addresses as JSON, CSV, or SQL inserts, up to a thousand rows, which is ideal for seeding a development database or testing a table layout.
+
+Project scaffolding is covered too. The .gitignore Generator builds a clean, deduplicated file for Node.js, Next.js, Python, Go, Rust, Java, Laravel, Flutter, and several editors and operating systems. The .htaccess Generator produces Apache rules for HTTPS redirects, canonicalisation, compression, caching, CORS, and security headers. The Lorem Code Generator creates realistic placeholder source code for UI mockups and documentation. Each of these MeridianParagon generators saves a search through old projects for a file you know you have written before.
+
+## Formatting, minifying, and comparing code
+
+Finally, MeridianParagon handles the cosmetic layer of code. The Code Beautifier formats HTML, CSS, JavaScript, TypeScript, PHP, and Python with your choice of indentation. Dedicated CSS, HTML, and JavaScript minifiers and beautifiers report byte-size differences so you can see what minification actually bought you. The SQL Formatter tidies queries for MySQL, PostgreSQL, SQL Server, and more, or minifies them to one line for a config file. The GraphQL Formatter and XML Formatter do the same for their respective languages, and the Markdown Editor provides a live side-by-side preview with tables, task lists, and code blocks.
+
+The Code Diff Checker deserves a special mention. Comparing two versions of a file line by line in the browser, with optional whitespace ignoring and a copyable unified diff, is often faster than opening a full version-control interface — especially when the two versions arrive in an email, a ticket, or a chat message rather than a repository. It is a small example of the MeridianParagon philosophy: the right tool, immediately, with nothing to install.
+
+## Building a MeridianParagon habit
+
+The value of MeridianParagon compounds when it becomes your first stop rather than your last resort. Bookmark the developer category, learn the names of the ten tools you use most, and let MeridianParagon absorb the interruptions that used to fragment your day: the unreadable payload, the mystery timestamp, the cron expression nobody wants to decode by hand. Because MeridianParagon asks for no account and charges nothing, there is no procurement decision to make and no trial expiring at an awkward moment. It is simply there, on any device, whenever a small task appears.
+
+That reliability is the real product. Nearly 400 free tools, organised into clear categories, running mostly in your browser, with no sign-up standing between you and the answer — that is what MeridianParagon offers developers, and it is why so many small tasks now start and end on the same page.
+
+## Key takeaways
+
+- MeridianParagon offers nearly 400 free online tools, including 52 developer utilities, with no sign-up required.
+- Most MeridianParagon tools run locally in your browser, which suits everyday payloads and files; still keep live production secrets out of any website.
+- For data work, MeridianParagon covers JSON formatting, validation, diffing, JSONPath, schema inference, and conversions to YAML, CSV, XML, and typed code.
+- For APIs, the MeridianParagon API Tester, Webhook Tester, HTTP status reference, and cURL converter cover quick checks and integration debugging.
+- JWT decoding, bcrypt, hashes, HMAC, Base64, and escaping tools on MeridianParagon handle the token and encoding questions that recur every week.
+- Regex and cron workbenches on MeridianParagon preview matches and next run times, preventing two classic sources of production incidents.
+- Generators for UUIDs, fake data, .gitignore, and .htaccess, plus formatters, minifiers, and a code diff checker, round out the MeridianParagon developer toolkit.
+
+<ToolLinks tools={[{name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format, minify and validate JSON on MeridianParagon and spot syntax errors fast'}, {name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Send HTTP requests and inspect bodies, headers and timings from your browser'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test regular expressions with live highlighting, capture groups and replace'}, {name:'JWT Decoder',url:'https://meridianparagon.com/jwt-decoder',note:'Decode a token header, payload and claims, with expiry shown in your time zone'}, {name:'Base64 Encoder and Decoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode and decode Base64 with full UTF-8 support, right in your browser'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare two code versions line by line and copy a unified diff'}, {name:'Cron Expression Generator',url:'https://meridianparagon.com/cron-expression-generator',note:'Build cron schedules and preview the next run times before you deploy'}, {name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Generate v4 or time-ordered v7 UUIDs, one or up to a thousand at a time'}, {name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format SQL queries with clean indentation or minify them to one line'}, {name:'.gitignore Generator',url:'https://meridianparagon.com/gitignore-generator',note:'Create a clean .gitignore for your stack, editor and operating system'}]} />
