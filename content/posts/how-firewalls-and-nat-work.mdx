@@ -1,0 +1,86 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every home network rests on two mechanisms most people never see: a firewall deciding which packets may pass, and Network Address Translation, or NAT, letting dozens of private devices share one public address. Together they explain why a laptop can browse the web yet cannot be reached directly from it, why online games complain about strict NAT types, why port forwarding exists, and why the exhaustion of IPv4 addresses did not end the internet. They are often confused with each other because consumer routers perform both jobs in one box, and because NAT incidentally blocks unsolicited inbound traffic, which looks like firewalling. But they solve different problems and fail in different ways, so understanding each separately clarifies home networking and cloud security groups alike.
+
+## Packet filtering: rules applied to headers
+
+The earliest firewalls were packet filters. Each packet arriving at the boundary is compared against an ordered list of rules that match on header fields: source and destination address, source and destination port, and protocol. A rule might permit outbound TCP traffic to port 443, deny inbound traffic to port 23, and the final default rule usually denies anything not explicitly allowed. Rules are evaluated in order and the first match wins, which makes rule ordering a security property in itself: a broad permit placed above a specific deny silently overrides it.
+
+Packet filtering is fast and simple, and it remains the foundation inside modern systems, from Linux nftables to cloud network ACLs. Its limitation is blindness to context. A stateless filter sees packets, not conversations. To let replies to outbound requests back in, an administrator must open inbound ports broadly, for example permitting all inbound TCP packets to high-numbered ports, which also admits unsolicited traffic to any service listening there. It cannot tell whether an inbound packet is the answer to a question the network asked or an attacker's opening move, because that distinction lives in connection history, not in any single header.
+
+## Stateful inspection: remembering conversations
+
+Stateful firewalls fix exactly that weakness by tracking connections. When an internal host opens a TCP connection, the firewall records the flow in a state table: the addresses and ports on both sides, the protocol, and the TCP state as the handshake and data transfer progress. Inbound packets are then admitted only if they belong to a known flow and fit its expected state, so a reply packet is welcomed while an unsolicited connection attempt to the same port is dropped. UDP has no handshake, so firewalls synthesise pseudo-state: an outbound UDP packet creates a temporary expectation that a reply from the contacted address and port will arrive within a timeout window, after which the entry expires.
+
+<Callout title="Default deny is the whole game">
+A firewall's value comes less from its clever rules than from its default. Default-deny means anything not explicitly permitted is dropped, so new services are protected until someone deliberately opens them. Default-allow inverts that safety and turns every forgotten service into an exposure.
+</Callout>
+
+## NAT and PAT: many private addresses, one public face
+
+NAT exists because IPv4 offers about 4.3 billion addresses, far fewer than the number of devices that want connectivity. Networks therefore use private address ranges internally, such as 192.168.0.0/16, which are never routed on the public internet. When a packet leaves for the internet, the router rewrites its source address to the router's single public address. The common variant, Port Address Translation or PAT, also rewrites the source port to a unique value chosen by the router, and records the mapping in a translation table: internal address and port, translated port, destination, and protocol. When a reply arrives addressed to that translated port, the router looks it up, rewrites the destination back to the internal host, and forwards it. Hundreds of devices share one public address because the port number, with roughly 65,000 possibilities per protocol, distinguishes their flows.
+
+Two consequences follow. First, NAT is inherently stateful, with the same table-size and timeout concerns as a stateful firewall; a busy router or carrier gateway can run out of ports for a given destination, which shows up as mysterious connection failures under load. Second, inbound connections have no mapping to follow, so unsolicited packets arriving at the public address cannot be delivered anywhere and are dropped. This is the incidental protection people mistake for a firewall. It is real but narrow: it does nothing about outbound connections to malicious servers, nothing about traffic between devices inside the network, and it evaporates the moment a mapping is created deliberately.
+
+```text
+Internal host          Router translation table        Internet
+192.168.1.20:51000  ->  203.0.113.7:62001  ->  198.51.100.5:443
+192.168.1.35:51000  ->  203.0.113.7:62002  ->  198.51.100.5:443
+Reply to 203.0.113.7:62002 is rewritten to 192.168.1.35:51000
+```
+
+## Port forwarding and NAT traversal
+
+Port forwarding is a standing instruction that repairs NAT's inbound blindness for one chosen service: packets arriving at a specified public port are always translated to a specified internal host and port. It is how a home server, camera, or game host becomes reachable from outside. The risk is equally direct: the forwarded service is now exposed to the entire internet's scanners within minutes, so it needs strong authentication, prompt patching, and ideally a non-standard port only as noise reduction, never as security. Universal Plug and Play automated this by letting applications request forwards themselves, which was convenient and also let malware open holes without the owner's knowledge; most security guidance now recommends disabling it.
+
+Applications that need peer-to-peer connectivity, such as voice calls and multiplayer games, use NAT traversal techniques instead. In hole punching, both peers first contact a rendezvous server, learn the public address and port each appears to use, then send packets to each other simultaneously so that each side's outbound packet creates the mapping that admits the other's inbound packet. It works when the router assigns the same translated port regardless of destination. When a router assigns a different port per destination, known as symmetric NAT, the rendezvous information is useless and traffic must be relayed through a server, adding cost and latency. This is the technical reality behind NAT type warnings in game consoles.
+
+## Carrier-grade NAT: NAT behind NAT
+
+As IPv4 addresses ran out, internet providers began placing customers behind their own large NAT layers, called carrier-grade NAT or CGNAT. The home router receives a private or shared address, typically in the 100.64.0.0/10 range reserved for this purpose, and the provider translates again before traffic reaches the public internet. Browsing works fine, but port forwarding on the home router accomplishes nothing, because the provider's layer still has no inbound mapping. Customers lose the ability to host services, some peer-to-peer applications degrade, and identifying which subscriber used a public address at a given time requires the provider to log port mappings, not just addresses.
+
+Recognising CGNAT is simple: compare the WAN address shown in the router's status page with the public address a what-is-my-IP service reports. If they differ, another translation layer sits upstream. Remedies include asking the provider for a public address, sometimes for a fee, using a VPN or tunnel service that provides a reachable endpoint, or moving the service to a cloud host. None of these is a configuration error at home; the limitation is structural, and hours spent re-checking router settings cannot fix it.
+
+## IPv6: the world without translation
+
+IPv6 was designed to make NAT unnecessary. With 128-bit addresses, every device can hold a globally routable address, and home networks receive a whole prefix to distribute. Inbound reachability is then governed purely by the firewall, which makes the default-deny inbound policy on IPv6 routers genuinely load-bearing rather than a backup to NAT. This separation is cleaner: addresses identify endpoints end to end, applications need no traversal tricks, and logging shows real source addresses. The transition is slow because IPv4 and IPv6 run in parallel, and translation mechanisms such as NAT64 exist to let IPv6-only networks reach IPv4 services, but the direction is clear. Engineers who learned networking through NAT sometimes treat a public address as inherently dangerous; in IPv6 the correct mental model is that reachability is a firewall policy decision, not an addressing accident.
+
+<Callout title="NAT is not a security boundary" tone="orange">
+NAT drops unsolicited inbound packets only because no mapping exists for them. It inspects nothing, authenticates nothing, and stops no outbound abuse. Treat the firewall rules as the security control and NAT as an addressing workaround, especially when IPv6 removes the workaround.
+</Callout>
+
+## DMZs and segmentation
+
+A demilitarised zone, or DMZ, applies the same thinking inside an organisation. Public-facing servers such as web and mail gateways sit in a separate network segment, with firewall rules allowing the internet to reach only their published ports, and allowing them only narrow, specific access inward, such as a web server querying a database on one port. If a DMZ server is compromised, the attacker lands in a segment that cannot freely reach workstations or internal systems. Home routers borrow the term for a cruder feature that forwards all unsolicited traffic to one chosen host, which is nearly the opposite of the enterprise idea and should be used, if at all, only for a device that is itself hardened and isolated.
+
+## WAF versus network firewall
+
+A web application firewall, or WAF, operates at a different layer entirely. A network firewall reasons about addresses, ports, protocols, and connection state; it happily passes an HTTPS request carrying a SQL injection attempt, because at its layer the packet is a legitimate flow to port 443. A WAF terminates or inspects the HTTP traffic itself and applies rules about requests: blocking known injection patterns, enforcing rate limits, rejecting malformed headers, and challenging automated abuse. The two are complements, not substitutes. The network firewall decides who may talk to what; the WAF decides whether what they say to the web application looks like an attack. Cloud deployments typically layer both, with security groups acting as stateful network firewalls around instances and a managed WAF in front of the load balancer.
+
+| Mechanism | Layer | Decides based on | Typical failure |
+| --- | --- | --- | --- |
+| Packet filter | Network and transport headers | Address, port, protocol | Cannot recognise reply traffic |
+| Stateful firewall | Connection state | Flow table and TCP state | State table exhaustion, idle timeouts |
+| NAT and PAT | Addressing | Translation table mappings | Port exhaustion, inbound unreachable |
+| Port forwarding | Addressing | Standing mapping rule | Exposed service gets scanned and attacked |
+| CGNAT | Provider addressing | Second translation layer | Hosting impossible from home |
+| WAF | Application, HTTP | Request content and behaviour | False positives blocking real users |
+
+## Pitfalls worth remembering
+
+Several recurring mistakes tie these mechanisms together. Opening a port forward to fix a connectivity problem without checking whether CGNAT makes it futile wastes an evening. Assuming NAT protects a device leads people to leave default passwords on cameras and network storage that later get forwarded or reached over IPv6. Forgetting state timeouts produces the classic works-until-idle bug in database pools and tunnels. Treating firewall rule lists as unordered produces permits that shadow denies. And logging only addresses in a NAT world, without ports and timestamps, makes incident investigation guesswork. The unifying habit is to ask, for any packet, three questions: what address translation will it undergo, what state entry will it create or match, and which rule, in order, decides its fate. If you can answer those, the behaviour of the network stops being mysterious.
+
+## Key takeaways
+
+- Packet filters match headers against ordered rules but cannot tell replies from unsolicited traffic; stateful firewalls track flows and admit only packets that belong to known connections.
+- NAT and PAT let many private devices share one public address by rewriting addresses and ports and recording mappings in a translation table.
+- Unsolicited inbound traffic dies at NAT for lack of a mapping, which is incidental protection, not a substitute for firewall policy.
+- Port forwarding creates a standing inbound mapping and exposes that service to the whole internet; UPnP automating it is a known risk.
+- Hole punching enables peer-to-peer traffic through many NATs, while symmetric NAT forces relaying through a server.
+- Carrier-grade NAT adds a second translation layer at the provider, breaking home hosting; comparing the router WAN address with the public address reveals it.
+- IPv6 removes the need for NAT and makes the firewall's default-deny inbound policy the real control over reachability.
+- DMZs and segmentation limit the blast radius of a compromised server or gadget by permitting only necessary flows between zones.
+- A WAF inspects HTTP request content while a network firewall governs addresses, ports, and state; production systems layer both.
+
+<ToolLinks tools={[{name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Look up details for an address you see in firewall or NAT logs.'},{name:'What Is My IP',url:'https://meridianparagon.com/what-is-my-ip',note:'Compare your public address with the router WAN address to spot CGNAT.'},{name:'Subnet Calculator',url:'https://meridianparagon.com/subnet-calculator',note:'Plan private ranges and DMZ segments without overlapping subnets.'},{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Verify whether a forwarded port is actually reachable from outside.'},{name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'Check the records a hostname resolves to before blaming the firewall.'}]} />

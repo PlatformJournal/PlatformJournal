@@ -1,0 +1,102 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every program manipulates values: numbers, strings, records, functions, connections, promises that have not resolved yet. A type system is the set of rules a language uses to classify those values and to decide which operations make sense on them. Adding two numbers is sensible. Adding a number to a database connection is not. Calling a function with three arguments when it expects two is not. Reading a field that does not exist on a record is not. Types are how a language turns those intuitions into checks, and where those checks happen, how strict they are, and how much the programmer has to spell out are among the deepest design choices a language makes.
+
+## What a type actually is
+
+A type is best understood as a set of values plus the operations permitted on them. The type of integers is the set of whole numbers within some range, together with arithmetic. The type of strings is sequences of characters, together with concatenation, slicing, and comparison. A record type such as a user profile is the set of combinations of its fields. A function type describes a mapping: given inputs of certain types, it produces an output of a certain type, and the checker verifies that every return path honours that promise.
+
+## Static versus dynamic: when are types checked?
+
+The first axis is timing. In a statically typed language — Java, C, Rust, Go, Haskell, TypeScript — types are checked before the program runs, usually at compile time. The checker analyses the source code, assigns a type to every expression, and rejects the program if the rules are violated. In a dynamically typed language — Python, JavaScript, Ruby, PHP in its classic form — values carry their types at runtime, and operations check those types as they execute. Adding a number to a string fails only when that line actually runs with those values.
+
+Neither approach removes types; they differ in when errors surface and what information is available where. Static checking finds whole categories of mistakes early, before deployment, and enables editors to offer precise autocomplete, safe rename, and jump-to-definition. The cost is upfront ceremony and occasional fights with a checker that cannot prove something the programmer knows is true. Dynamic typing optimises for speed of writing and flexibility: heterogeneous collections, duck typing, and metaprogramming come naturally. The cost is that errors hide in rarely executed paths, and large refactors rely on tests and search rather than a checker enumerating the breakage.
+
+| Axis | Question it answers | One pole | Other pole |
+| --- | --- | --- | --- |
+| Static vs dynamic | When are types checked? | Before running, at compile time | During execution, per operation |
+| Strong vs weak | How freely are values converted? | Conversions are explicit and checked | Values coerce silently between types |
+| Nominal vs structural | What makes two types equal? | Same declared name | Same shape of fields and methods |
+| Manifest vs inferred | Who writes the types down? | Programmer annotates | Checker deduces from usage |
+
+## Strong versus weak: how much silent conversion happens?
+
+The second axis is strictness about conversion, and it is independent of timing. A strongly typed language refuses to silently reinterpret a value as another type. Python is dynamic but strong: adding a number and a string raises an error rather than guessing. JavaScript is dynamic and weak: adding a number and a string concatenates, subtracting strings converts them to numbers, and an empty array can compare equal to false through a chain of coercions that surprises even experienced developers. C is static but comparatively weak, permitting implicit conversions between numeric types and, through casts and pointers, reinterpretation of raw memory.
+
+<Callout title="Static does not mean strong, and dynamic does not mean weak">
+These are two separate dials. Python proves a language can be dynamic and strong. C proves a language can be static and permissive. TypeScript is static and, because it compiles to JavaScript, inherits some weak runtime behaviour at its edges. Keeping the axes separate prevents most arguments about typing from talking past each other.
+</Callout>
+
+## Type inference and the Hindley-Milner idea
+
+Static typing historically meant annotating everything, which made code verbose. Type inference removes most of that burden: the programmer writes expressions, and the checker deduces the types. The classic algorithm behind this is Hindley-Milner inference, developed for ML in the late 1970s and still the conceptual core of Haskell, OCaml, F sharp, Elm, and large parts of Rust, Swift, Kotlin, and TypeScript.
+
+The intuition is constraint solving. When the checker sees an unknown type, it creates a placeholder variable. Every use of a value generates a constraint: this placeholder must be a number because it is added to a number; that placeholder must equal the return type of a function; these two placeholders must be the same type because one is assigned to the other. The checker then unifies the constraints, substituting placeholders with concrete types or with each other, and reports an error only if the constraints contradict — if one placeholder would have to be both a string and a number. Generalisation is the finishing touch: a function whose type still contains unconstrained placeholders can be used at many different concrete types, which is exactly what generics need.
+
+```text
+let double x = x + x
+-- x is used with + , so x must be numeric
+-- the result has the same type as x
+-- inferred: double takes a number and returns a number
+
+let first pair = pair.left
+-- pair must have a left field of some type a
+-- inferred: first takes a record with left of type a,
+-- and returns a, for any a
+```
+
+## Generics: types as parameters
+
+Generics let code be written once for many types without giving up checking. A list of integers and a list of strings share the same operations — append, iterate, measure length — but must not be mixed. Without generics, languages forced a choice between duplicating the list implementation per element type or storing everything as a generic object and casting on the way out, which moves errors back to runtime. With generics, the element type becomes a parameter of the list type, and the checker verifies that only values of that type go in and that values coming out have that type.
+
+## Algebraic data types: modelling states that cannot be wrong
+
+Algebraic data types, borrowed from the ML family and now present in Rust, Swift, Kotlin, Scala, and TypeScript through discriminated unions, come in two flavours. Product types combine fields: a point has an x and a y, and the number of possible values is the product of the possibilities of each field. Sum types offer alternatives: a result is either a success carrying a value or a failure carrying an error; a shape is a circle with a radius or a rectangle with width and height. The number of possible values is the sum of the alternatives.
+
+Sum types matter because they let the type system enforce that invalid states are unrepresentable. Instead of a record with a status string plus a pile of nullable fields where only some combinations make sense, each alternative carries exactly the data valid for that state. Pattern matching then forces the programmer to handle every alternative, and adding a new alternative makes the checker list every match site that needs updating. Entire categories of bugs — forgetting the error case, reading a field that only exists in one state, a status value nobody anticipated — become compile errors instead of production incidents.
+
+```text
+type PaymentResult =
+    | Approved of transactionId
+    | Declined of reason
+    | Pending of retryAfterSeconds
+
+-- Handling a PaymentResult requires covering
+-- all three cases. Forget one, and the checker
+-- refuses to compile until you decide what it means.
+```
+
+## Null safety: the billion-dollar mistake, contained
+
+Null references, which Tony Hoare famously called his billion-dollar mistake, let any reference type secretly also contain the value meaning nothing here. The type says user, but the value may be absent, and dereferencing it crashes. Languages have attacked this in waves. Option or Maybe types, from the ML tradition, make absence explicit in the type: a value is either present or absent, and the checker forces handling of both. Kotlin, Swift, and TypeScript took a pragmatic route, splitting types into nullable and non-nullable versions and requiring a check, a safe-call operator, or an explicit assertion before use. Rust removed null entirely in favour of its Option type.
+
+<Callout title="Make illegal states unrepresentable" tone="orange">
+The highest-leverage typing habit is not annotating more; it is modelling better. Prefer a sum type over a status string plus nullable fields, a dedicated identifier type over a raw string, and a non-empty list type over a list plus a comment. Each choice deletes a class of runtime checks and the bugs that came from forgetting one.
+</Callout>
+
+## Gradual typing and TypeScript
+
+Gradual typing occupies the middle ground: a language where typed and untyped code coexist, and annotations can be added incrementally. TypeScript is the defining example. It layers a structural, inference-heavy type system over JavaScript, checks what it can, and erases all types when emitting JavaScript. The any type is the escape hatch that opts a value out of checking, and unknown is its safer sibling that forces narrowing before use.
+
+The crucial subtlety is that TypeScript types are not runtime guarantees. They describe what the programmer believes, and because JavaScript underneath is dynamic and weak, data arriving from a network, a cast, or an any-typed library can violate those beliefs silently. This is not a flaw unique to TypeScript; it is the defining bargain of gradual typing. You gain editor tooling, refactoring safety, and documentation across a huge existing ecosystem, in exchange for accepting that the checker is advisory at the boundaries. Teams that understand the bargain validate external data at runtime and keep any quarantined. Teams that mistake annotations for proof ship the same runtime errors they thought they had eliminated.
+
+## Runtime cost: what types cost when the program runs
+
+Types are sometimes described as free because many are erased before execution, and often that is true: a statically checked program can run with no per-operation type tests, and the compiler can use type knowledge to choose efficient representations, unbox numbers, and devirtualise calls. Monomorphised generics and value types in Rust, Go, and modern Java all exploit this. Dynamic languages pay for flexibility with runtime type tags on values and checks or speculative optimisations in the interpreter and JIT, recovering much of the cost when types turn out to be predictable in practice, which they usually are.
+
+## Pitfalls worth knowing
+
+Over-annotating fights inference; annotate function boundaries and public APIs, and let inference handle locals. Reaching for any, casts, or unchecked assertions to silence the checker converts a found bug into a hidden one, so keep escape hatches small and wrapped in validation. Modelling everything as strings and numbers throws away the checker's help exactly where domain rules live, while encoding every business rule into elaborate types can produce a system only its author can modify. And types prove shape and consistency, not intent: they cannot verify that a price is the right price or that a permission check targeted the right user. Tests and review remain necessary — the checker handles the mechanical questions so human attention goes to the rest.
+
+## Key takeaways
+
+- A type is a set of values plus permitted operations; subtyping, variance, and most type-system subtleties follow from reasoning about those sets and the direction values flow.
+- Static versus dynamic is about when types are checked, while strong versus weak is about silent conversion — independent axes that are constantly confused.
+- Hindley-Milner inference solves type constraints by unification, letting languages deduce most types from usage; overloading, recursion, and ambiguous literals mark its limits.
+- Generics parameterise code over types, and erasure, monomorphisation, and reification trade runtime information, binary size, and optimisation differently.
+- Algebraic data types and null safety make invalid states unrepresentable, turning forgotten cases and absent values into compile-time errors.
+- Gradual typing, as in TypeScript, trades runtime guarantees for incremental adoption; validate data at boundaries and quarantine escape hatches like any.
+- Types are usually erased and often help performance, but boxing, casts, and retained type information can cost; their main value is correctness and refactorability.
+
+<ToolLinks tools={[{name:'JSON to TypeScript',url:'https://meridianparagon.com/json-to-typescript',note:'Generate TypeScript interfaces from a JSON payload'}, {name:'JSON to Code',url:'https://meridianparagon.com/json-to-code',note:'Turn JSON into typed code structures in many languages'}, {name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format source code cleanly before reading or sharing it'}, {name:'JSON Validator',url:'https://meridianparagon.com/json-validator',note:'Check that JSON data is well formed before trusting its shape'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test the patterns used to validate typed input fields'}]} />

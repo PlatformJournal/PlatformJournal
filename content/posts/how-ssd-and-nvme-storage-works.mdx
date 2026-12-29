@@ -1,0 +1,90 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A modern solid-state drive is a small computer pretending to be a disk. Inside the enclosure sit NAND flash chips that store bits as trapped electric charge, a controller running sophisticated firmware, and often a DRAM cache. The host computer issues simple read and write commands, but the drive silently translates, relocates, compresses, encrypts, and garbage-collects data behind the scenes. Understanding that hidden machinery explains why SSDs are so fast, why they slow down when nearly full, why they wear out, and why the NVMe protocol replaced SATA for serious storage.
+
+This article works from the transistor up: how NAND cells store one to four bits, why flash can only be erased in large blocks, how the flash translation layer maps logical addresses to physical pages, how wear leveling and garbage collection keep the drive alive, what TRIM and over-provisioning do, how NVMe queues differ from SATA and AHCI, and how endurance ratings such as TBW should be read.
+
+## NAND flash: storing bits as trapped charge
+
+Each NAND cell is a transistor with a floating gate or charge-trap layer that can hold electrons. The amount of trapped charge shifts the voltage at which the transistor switches on, and the drive measures that threshold voltage to read the stored value. Writing means forcing electrons into the trap with a high voltage; erasing means pulling them out again. Both operations stress the insulating oxide, which is why flash cells survive only a limited number of program and erase cycles.
+
+How many bits a cell stores depends on how many charge levels the drive can reliably distinguish. **SLC** (single-level cell) stores one bit with two levels: fast, durable, expensive. **MLC** stores two bits with four levels. **TLC**, the mainstream choice, stores three bits with eight levels. **QLC** stores four bits with sixteen levels, packing more capacity per chip at the cost of slower writes and lower endurance. Each added bit halves the voltage margin between levels, so sensing must be more precise, error correction must work harder, and cells wear out sooner. Modern drives compensate with powerful LDPC error correction, careful voltage calibration, and read-retry techniques that re-sense marginal cells at adjusted thresholds.
+
+| Cell type | Bits per cell | Charge levels | Typical endurance | Typical use |
+| --- | --- | --- | --- | --- |
+| SLC | 1 | 2 | Around 100,000 cycles | Enterprise cache, industrial |
+| MLC | 2 | 4 | Around 10,000 cycles | Older premium drives |
+| TLC | 3 | 8 | Around 3,000 cycles | Mainstream consumer and data centre |
+| QLC | 4 | 16 | Around 1,000 cycles | High-capacity, read-heavy storage |
+
+## Pages, blocks, and the erase problem
+
+NAND is organised into **pages**, typically 4 to 16 kilobytes, grouped into **blocks** of hundreds of pages, totalling several megabytes. The asymmetry that shapes everything else is this: you read and write (program) by the page, but you can only erase by the block. Worse, a page must be erased before it can be written again; you cannot overwrite data in place the way a magnetic disk can.
+
+So when the host overwrites a file, the SSD does not modify the old pages. It writes the new data to fresh, already-erased pages elsewhere and marks the old pages invalid. Over time, blocks fill with a mixture of valid and invalid pages. Before a block can be reused, its remaining valid pages must be copied elsewhere and the whole block erased. That housekeeping is garbage collection, and its efficiency determines both performance and lifespan.
+
+<Callout title="Write amplification is the hidden tax">
+Because valid pages must be relocated during garbage collection, the NAND may write far more data than the host requested. The ratio is called write amplification. A nearly full drive running random writes can amplify writes several times over, burning endurance and slowing down. Keeping free space on the drive is not tidiness — it directly reduces this tax.
+</Callout>
+
+## The flash translation layer: a map for every page
+
+The host sees logical block addresses, LBAs, numbered from zero to the drive's capacity. The physical location of that data changes constantly as pages are relocated. The **flash translation layer**, or FTL, is the firmware that maintains the mapping from each LBA to its current physical page, much like a database index. On a multi-terabyte drive this map holds hundreds of millions of entries, which is why many SSDs carry DRAM to cache it. DRAM-less drives store the map in NAND and cache part of it in host memory via Host Memory Buffer, trading a little performance for lower cost.
+
+The FTL also handles bad-block management, error correction, read disturb mitigation — repeatedly reading one page can disturb neighbours, so the controller refreshes them — and data retention management, since trapped charge slowly leaks, faster at high temperatures and as cells wear. When power is lost unexpectedly, enterprise drives use capacitors to flush in-flight writes; consumer drives rely on careful journaling so the mapping table never points at half-written data.
+
+## Wear leveling and garbage collection
+
+Cells wear out with each erase, so the controller must spread erases evenly across all blocks: **wear leveling**. Dynamic wear leveling directs new writes to the least-worn free blocks. Static wear leveling goes further, occasionally relocating cold, rarely changed data so that the blocks holding it can join the rotation. Without this, a drive storing a static operating system and a busy scratch area would wear out the scratch blocks while most of the NAND stayed pristine.
+
+**Garbage collection** reclaims blocks whose pages are mostly invalid. The controller picks a victim block — ideally one with few valid pages — copies those valid pages to a new location, then erases the block and returns it to the free pool. Collection can run in the background during idle time or be forced in the foreground when free blocks run out, which is when users feel stutter. Sequential writes are kind to garbage collection because whole blocks become invalid together; small random overwrites scatter invalid pages everywhere, forcing many relocations. This is the deep reason SSDs prefer large, sequential, TRIM-aware workloads.
+
+## TRIM and over-provisioning
+
+When a file is deleted, the filesystem knows those LBAs are free, but the SSD does not — as far as it knows, the pages still hold valid data worth relocating during garbage collection. **TRIM** is the command that closes this gap: the operating system tells the drive which ranges are no longer needed, and the FTL marks those pages invalid immediately. The result is less write amplification, better sustained performance, and longer life. TRIM requires support from the OS, filesystem, and any layers in between; encryption layers, RAID controllers, and some USB enclosures historically blocked it, quietly degrading drives.
+
+**Over-provisioning** is spare capacity the manufacturer withholds from the advertised size, plus any space the user leaves unpartitioned. This reserve gives garbage collection room to work: more free blocks means victim blocks contain fewer valid pages, so collection copies less and erases sooner. A drive marketed as 1 terabyte with 1024 gibibytes of raw NAND might expose about 931 gibibytes to the host, the difference funding wear leveling, bad-block replacement, and the SLC write cache. Leaving ten to twenty percent of a consumer drive empty is a cheap way to add over-provisioning of your own.
+
+<Callout title="The SLC cache cliff" tone="orange">
+Many TLC and QLC drives write incoming data first into a fast pseudo-SLC cache, where cells temporarily store one bit each. Short bursts feel blazingly fast. Once the cache fills during a long copy, data must fold into native TLC or QLC mode and speed can drop several-fold. Benchmarks that only write a few gigabytes never see this cliff; sustained-write tests reveal it immediately.
+</Callout>
+
+## NVMe versus SATA and AHCI
+
+Early SSDs spoke SATA, a protocol designed for spinning disks, through the AHCI host interface. AHCI offers a single command queue with 32 entries, and each command carries register-level overhead that made sense when a seek took milliseconds. An SSD that answers in tens of microseconds spends more time on protocol overhead than on storage, and one queue cannot exploit the massive internal parallelism of NAND — dozens of dies that could work simultaneously.
+
+**NVMe** (Non-Volatile Memory Express) was designed for flash from scratch. It runs over PCIe, giving each drive multiple lanes of high-bandwidth connectivity — a PCIe 4.0 x4 link moves roughly 8 gigabytes per second, and PCIe 5.0 doubles that. More importantly, NVMe supports up to 65,535 queues with 65,535 entries each, so every CPU core can submit work without contending on a shared queue or lock. Commands are streamlined, completion signalling uses message-signalled interrupts, and features such as namespaces, zoned namespaces, and direct data placement expose flash behaviour to software that can use it.
+
+| Property | SATA with AHCI | NVMe over PCIe |
+| --- | --- | --- |
+| Maximum bandwidth | About 600 megabytes per second | Several gigabytes per second per drive |
+| Queues | 1 queue, 32 commands | Up to 65,535 queues |
+| Designed for | Spinning disks | NAND flash parallelism |
+| Typical latency | Higher, protocol-bound | Tens of microseconds |
+| Form factors | 2.5 inch, M.2 SATA | M.2, U.2, EDSFF, add-in cards |
+
+The practical gap is not only peak sequential speed, which matters for large file copies, but random read performance at low queue depth — the pattern of launching applications, loading game assets, and querying databases. NVMe drives also need thermal care: controllers throttle when hot, and a fast Gen5 drive under a graphics card without a heatsink can slow itself to protect the NAND.
+
+## Endurance: TBW, DWPD, and realistic lifespan
+
+Manufacturers rate endurance as **TBW**, terabytes written: the total host data the drive is warranted to accept, or as **DWPD**, drive writes per day over the warranty period. A 1 terabyte consumer TLC drive might carry a 600 TBW rating. Writing 50 gigabytes every day — far more than typical desktop use — would take over thirty years to reach it. Enterprise drives offer higher DWPD tiers for write-heavy database and logging workloads, using better NAND binning, more over-provisioning, and sometimes SLC or high-endurance TLC.
+
+Two cautions apply. First, TBW counts host writes, while write amplification means the NAND endures more; the rating already accounts for expected workloads, but pathological random-write patterns on a full drive age it faster. Second, endurance is not the only failure mode. Controllers die, firmware has bugs, and data retention fades when a worn drive sits unpowered in a hot drawer — charge leakage accelerates with wear and temperature, so an SSD is a poor choice for decade-long cold archival without periodic power and refresh. For backups, the rule remains multiple copies on different media.
+
+## Common pitfalls
+
+The recurring mistakes follow from treating an SSD like a hard disk. Filling it to the brim starves garbage collection and invites the slowdown users blame on age. Defragmenting is pointless and harmful — fragmentation does not slow flash, and the extra writes only consume endurance; modern operating systems instead send TRIM on a schedule. Benchmarking with tiny test files measures the SLC cache, not the drive. Buying QLC for a write-heavy database or video-scratch role invites the cache cliff and early wear. Ignoring thermals throttles fast NVMe drives. Assuming deleted data can be recovered like on a hard disk fails because TRIM and garbage collection destroy it quickly — good for security, bad for accidents. And trusting a single SSD with the only copy of anything ignores that flash fails suddenly and completely, with none of the clicking warnings of a dying hard drive.
+
+## Key takeaways
+
+- NAND cells store bits as trapped charge; SLC through QLC trade capacity against speed, voltage margin, and endurance.
+- Flash writes by the page but erases by the block, so overwrites go to fresh pages and old pages are invalidated — the root of garbage collection and write amplification.
+- The flash translation layer maps every logical address to a moving physical page and quietly handles wear leveling, error correction, and bad blocks.
+- TRIM tells the drive which data is dead, and over-provisioning gives garbage collection room; both cut write amplification and extend life.
+- NVMe replaces SATA and AHCI with PCIe bandwidth and tens of thousands of queues, exposing NAND parallelism and cutting latency.
+- Pseudo-SLC caches make bursts fast and long writes slow once they fill — judge drives by sustained, not peak, performance.
+- TBW and DWPD ratings describe warranted host writes; typical users will not exhaust them, but heat, fullness, and unpowered retention still matter.
+- Keep free space, enable TRIM, cool fast drives, monitor health logs, and never keep the only copy of important data on one SSD.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert drive capacities and file sizes between units'}, {name:'Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure how fast your connection can fill a new drive'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate random data patterns for storage testing'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work out TBW, DWPD, and write-amplification arithmetic'}, {name:'Binary Hex Text Converter',url:'https://meridianparagon.com/binary-hex-text-converter',note:'Convert between binary, hex, and text representations'}]} />

@@ -1,0 +1,82 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Dynamic programming has a reputation for being the hardest topic in algorithm interviews and the least useful in everyday engineering. Both halves are wrong. The technique is simple: when a problem breaks into smaller versions of itself, and those smaller versions keep recurring, solve each distinct subproblem once, remember the answer, and reuse it. That idea turns exponential brute force into polynomial algorithms and quietly powers spell checkers, genome alignment, route planners, and resource allocators. What feels hard is the modelling step: deciding what a subproblem is, what state describes it, and how small answers combine into larger ones. This article builds that skill systematically.
+
+## The two properties that make dynamic programming work
+
+Dynamic programming applies when a problem has two properties at once. The first is optimal substructure: an optimal solution to the whole problem can be assembled from optimal solutions to its subproblems. Finding the cheapest route from city A to city C that passes through city B, for example, requires the cheapest route from A to B and the cheapest route from B to C; any detour inside either leg would make the whole route worse, so the legs must themselves be optimal. The second property is overlapping subproblems: the natural recursive decomposition revisits the same subproblems many times, so caching their answers saves real work. Divide and conquer algorithms such as merge sort have optimal substructure but their subproblems are disjoint, so there is nothing to reuse. A problem with overlapping subproblems but no optimal substructure cannot be solved this way either, because knowing the best answer to each piece would not tell you the best combination.
+
+The Fibonacci sequence is the standard illustration because the overlap is so visible. The naive recursion computes fib of n by computing fib of n minus one and fib of n minus two, each of which branches again. The call tree contains fib of n minus two twice, fib of n minus three three times, and so on, growing to roughly the golden ratio raised to the power n calls. Yet there are only n plus one distinct subproblems. Remembering each answer the first time it is computed collapses exponential work into linear work. Almost every dynamic programming solution is that observation wearing a more complicated costume: the recursion tree is huge, the set of distinct states is modest, and the gap between those two numbers is exactly the speedup on offer.
+
+<Callout title="Count states, not calls">
+Before writing any dynamic programming code, estimate two numbers: how many distinct subproblems exist, and how much work combining their answers takes. Their product is your running time. If the state count is already too large, no implementation trick will save the approach, and you need a different formulation or an approximation.
+</Callout>
+
+## Memoization versus tabulation
+
+Memoization follows the structure of the problem, so it is usually faster to write correctly, especially when the dependency pattern is irregular or when only a fraction of the state space is actually reachable from the initial call. Its costs are recursion depth, which can overflow the stack for large inputs, and per-call overhead from hash maps or function calls. Tabulation avoids recursion, tends to have tighter constant factors because it works with arrays and simple loops, and makes space optimisation natural because you can see exactly which previous rows are still needed. Its cost is that you must discover a valid filling order yourself, and you typically compute every state in the table even if some are unreachable. A common professional pattern is to prototype with memoization to validate the recurrence, then convert to tabulation when performance, stack safety, or memory demands it.
+
+| Aspect | Memoization (top-down) | Tabulation (bottom-up) |
+| --- | --- | --- |
+| Direction | From the full problem down to base cases | From base cases up to the full problem |
+| States computed | Only those reachable from the initial call | Usually every state in the table |
+| Main risk | Stack overflow on deep recursion | Filling in an order that reads unfinished cells |
+| Space optimisation | Hard; the cache holds arbitrary states | Often easy; keep only the last row or two |
+| Code shape | Recursion plus a cache check | Nested loops over a table |
+| Best when | Dependencies are irregular or sparse | Dependencies are regular and dense |
+
+## A repeatable method for designing state
+
+Most failed dynamic programming attempts fail at state design, not coding. A reliable method has five steps. First, define the state in one precise sentence, including every parameter and what the stored value means: for example, dp of i and w is the maximum value achievable using some of the first i items with total weight at most w. If you cannot state it that precisely, the code will not rescue you. Second, write the recurrence: how does the answer for a state follow from answers to smaller states, usually by enumerating the choices available at that state and taking the best. Third, identify the base cases, the states small enough to answer directly, and make sure every recurrence path eventually reaches one. Fourth, determine the evaluation order, or confirm that memoization handles it. Fifth, locate the final answer: it is often one specific cell, but sometimes it is the maximum over a whole row, and confusing the two is a classic source of off-by-one answers.
+
+## Knapsack: choosing under a budget
+
+The 0/1 knapsack problem asks for the most valuable subset of items whose total weight fits a capacity, where each item is taken whole or not at all. With n items and capacity W, the state dp of i and w, the best value using some of the first i items within weight w, leads to a two-choice recurrence. Either item i is skipped, giving dp of i minus one and w, or it is taken, giving its value plus dp of i minus one and w minus its weight, provided it fits. The answer is the better of the two. Filling the table costs time proportional to n times W, which is a dramatic improvement over checking all two-to-the-n subsets, but note the subtlety: the running time depends on the numeric value of W, not on the number of bits needed to write W down. Algorithms with this property are called pseudo-polynomial, and they explain why knapsack is NP-hard yet perfectly practical for capacities in the thousands or millions.
+
+```python
+def knapsack(weights, values, capacity):
+    n = len(weights)
+    dp = [[0] * (capacity + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        w_i, v_i = weights[i - 1], values[i - 1]
+        for w in range(capacity + 1):
+            skip = dp[i - 1][w]
+            take = v_i + dp[i - 1][w - w_i] if w_i <= w else -1
+            dp[i][w] = max(skip, take)
+    return dp[n][capacity]
+```
+
+## Edit distance: aligning two sequences
+
+Edit distance measures how many insertions, deletions, and substitutions turn one string into another, and it underlies spell checkers, diff tools, DNA alignment, and fuzzy search. The state dp of i and j is the distance between the first i characters of one string and the first j characters of the other. If the next characters match, no operation is needed and the answer is dp of i minus one and j minus one. Otherwise you pay one operation and choose the cheapest of deleting a character, inserting a character, or substituting, corresponding to three neighbouring cells. The base cases are the first row and column: turning an empty string into a string of length j takes j insertions, and the reverse takes j deletions.
+
+<Callout title="Watch the pseudo-polynomial trap" tone="orange">
+Knapsack-style tables scale with the numeric size of the capacity, not the input length. A capacity of ten fits on a napkin; a capacity of ten billion, written in eleven characters, demands a table with billions of columns. Always ask whether a dimension of your table is a count of things or a magnitude, because magnitudes can explode.
+</Callout>
+
+## Longest increasing subsequence: two different recurrences
+
+The longest increasing subsequence problem, finding the longest strictly increasing sequence that respects the original order, is instructive because it admits two genuinely different dynamic programming formulations. The textbook one defines dp of i as the length of the best increasing subsequence ending exactly at position i. The recurrence scans all earlier positions with smaller values and extends the best of them, giving quadratic time. The phrase ending exactly at is doing heavy lifting: it makes the recurrence valid, because any subsequence ending at i must come from a subsequence ending at some earlier smaller element, and the final answer is the maximum over all i rather than any single cell.
+
+The faster formulation keeps, for each possible length, the smallest possible tail value of an increasing subsequence of that length. Scanning the input, each new value either extends the longest subsequence found so far or replaces the first tail that is greater than or equal to it, located by binary search. This runs in n log n time and is still dynamic programming in spirit: the array of tails is a compressed summary of subproblem answers, maintained incrementally. Comparing the two versions is a good reminder that the state definition is a design choice, and a cleverer state can change the complexity class of the whole solution. It also warns that the tails array itself is not a valid subsequence, even though its length is the correct answer, a fact that surprises almost everyone the first time.
+
+## Space optimisation and its limits
+
+Once a table is being filled row by row, it is natural to ask how much of it must be kept. If each cell depends only on the previous row, two rows suffice; if it also depends on the current row's earlier cells, careful ordering sometimes reduces storage to a single row. Knapsack is the famous example: iterating capacity from high to low lets one array serve as the whole table, because reading dp of w minus weight then still refers to the previous item's row rather than reusing the current item twice. Iterating from low to high would silently solve the unbounded knapsack instead, where each item can be taken repeatedly. That one-character direction change swapping two different problems is probably the single most instructive bug in the whole subject.
+
+## Pitfalls that waste the most time
+
+Several failure modes account for most dynamic programming bugs. The first is a state that forgets something, discussed earlier, which produces confidently wrong answers rather than crashes. The second is base cases that are almost right: initialising a table with zeros when some states are unreachable, so impossible states contribute phantom zero-cost paths. When not every state is reachable, initialise with negative or positive infinity as appropriate and guard transitions so unreachable states never win a comparison. The third is evaluation order: reading a cell that has not been filled yet, which in tabulation returns whatever initial value happens to be there. The fourth is confusing the answer location, returning the last cell when the definition requires a maximum over a row, or the reverse. The fifth is overflow: counts of ways can grow exponentially, so languages with fixed-width integers need wider types or modular arithmetic, decided before coding rather than after a test fails.
+
+## Key takeaways
+
+- Dynamic programming needs both optimal substructure and overlapping subproblems; it solves each distinct subproblem once and reuses the answer.
+- Estimate the state count and the cost per state first; their product is the running time, and it decides feasibility before any code is written.
+- Memoization is top-down and computes only reachable states; tabulation is bottom-up, avoids recursion, and enables space optimisation.
+- Define the state in one precise sentence, write the recurrence from the available choices, fix base cases, choose an order, and locate the final answer.
+- A state must contain everything the future depends on; forgetting a parameter yields plausible code with wrong answers.
+- Knapsack runs in time proportional to items times capacity, which is pseudo-polynomial and explodes when capacity is a huge magnitude.
+- Edit distance, knapsack reconstruction, and the two LIS formulations show that state design is a choice that changes complexity and what can be recovered.
+
+<ToolLinks tools={[{name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through state counts, powers, and logarithms when sizing a DP table.'},{name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate small random test cases to check a recurrence against brute force.'},{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format nested DP loops so the filling order is easy to inspect.'},{name:'Line Sorter',url:'https://meridianparagon.com/line-sorter',note:'Sort sample inputs when testing subsequence and selection problems.'},{name:'Average Mean Median Mode Calculator',url:'https://meridianparagon.com/average-mean-median-mode-calculator',note:'Summarise benchmark timings across input sizes instead of trusting one run.'}]} />

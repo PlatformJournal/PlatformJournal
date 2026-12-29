@@ -1,0 +1,91 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Quantum computing attracts two opposite reactions: breathless claims that it will revolutionise everything within a few years, and dismissals that it is a laboratory curiosity that will never matter. Both miss the interesting truth. A quantum computer is a machine that computes by manipulating quantum-mechanical states directly, and for a specific class of problems that gives it an advantage no classical computer can match. For most other problems it offers nothing at all. Understanding where the boundary lies — qubits, superposition, entanglement, interference, error correction, and the limits of today's noisy machines — is the difference between evaluating the field and merely reacting to its headlines.
+
+## Qubits: information with amplitudes
+
+A classical bit is always 0 or 1. A qubit, the quantum unit of information, is described by a combination of the 0 state and the 1 state, each weighted by a number called an amplitude. The amplitudes can be positive, negative, or complex, and the probability of measuring a particular outcome is the square of the magnitude of its amplitude. Before measurement, the qubit is not secretly 0 or secretly 1; the amplitudes themselves are the state, and they can interfere with each other, reinforcing or cancelling, much like waves.
+
+That last property is the whole game. A register of n qubits is described by 2 to the power n amplitudes, one for every possible bit string, so the state space grows exponentially with the number of qubits. Fifty qubits need more amplitudes than a classical machine can comfortably store. But this does not mean a quantum computer tries every answer at once and reads out the best one, which is the most common misconception in popular writing. Measurement collapses the state to a single outcome sampled according to those probabilities, destroying the rest. The art of quantum algorithm design is arranging interference so that wrong answers cancel and right answers amplify before anyone measures.
+
+```text
+Classical register of 3 bits:   one of 8 values, e.g. 101
+Quantum register of 3 qubits:   amplitudes for all 8 values
+                                000 001 010 011 100 101 110 111
+Measurement returns one value, with probability given
+by the square of its amplitude. Everything else is lost.
+```
+
+Physically, qubits are built from whatever quantum system engineers can control precisely: superconducting circuits cooled near absolute zero, individual ions trapped by electromagnetic fields, photons, neutral atoms held in laser tweezers, and defects in diamond, among others. Each platform trades off speed, fidelity, connectivity, and manufacturability differently, and none has yet won decisively. What they share is fragility: any unintended interaction with the environment, called decoherence, scrambles the amplitudes and erases the quantum advantage, which is why these machines live inside elaborate shielding and refrigeration.
+
+## Superposition and entanglement
+
+Superposition is the ability of a qubit to exist in a weighted combination of 0 and 1, and it is created routinely by gates that rotate the state. Entanglement is stranger and more powerful. Two entangled qubits cannot be described independently; only the joint state exists. Measuring one instantly constrains what measuring the other can give, even though neither had a definite value beforehand. Einstein called this spooky action at a distance, and decades of experiments have confirmed that nature really behaves this way, with no hidden classical explanation.
+
+Entanglement is what separates a quantum computer from a collection of independent probabilistic bits. Without it, each qubit could be simulated efficiently on a classical machine and nothing exponential would happen. With it, correlations across the whole register carry the computation. It is also the resource that error correction consumes in bulk, and the reason quantum networking and quantum cryptography are separate research fields: distributing entanglement reliably is hard, valuable, and fundamentally different from sending classical messages.
+
+<Callout title="Superposition is not parallelism you can read">
+A quantum register holds amplitudes for exponentially many values, but measurement reveals exactly one of them. Algorithms win not by checking every answer and picking the best, but by using interference to make wrong answers cancel and right answers likely. Any explanation that skips interference is skipping the mechanism.
+</Callout>
+
+## Quantum gates and circuits
+
+Computation proceeds by applying gates: reversible operations that rotate qubit states and entangle them. Single-qubit gates adjust amplitudes and phases; two-qubit gates such as CNOT flip a target qubit depending on the state of a control qubit, creating entanglement in the process. A quantum program is a circuit, a sequence of gates followed by measurement, and a small universal set of gates suffices to approximate any operation, just as NAND gates suffice for classical logic.
+
+Two constraints shape everything. First, gates must be reversible, because quantum evolution preserves information; there is no direct equivalent of erasing a bit or copying an arbitrary unknown state, the latter being the no-cloning theorem. Algorithms must therefore be designed to uncompute temporary work rather than discard it. Second, gates are imperfect. Every operation introduces a small error, and errors accumulate across a circuit, which limits how deep a circuit can run before the result dissolves into noise. Gate fidelity — how close an operation is to its ideal — is arguably the single most important number in the field.
+
+| Concept | Classical analogue | Key difference |
+| --- | --- | --- |
+| Qubit | Bit | Amplitudes for 0 and 1, with phase |
+| Superposition | None | Weighted combination, not a definite value |
+| Entanglement | Correlation | Joint state only; no independent description |
+| Gate | Logic gate | Reversible rotation of the state |
+| Measurement | Reading a bit | Probabilistic, and destroys the state |
+| Error correction | Redundant bits | Encodes one logical qubit in many physical ones |
+
+## Interference: where the speedup comes from
+
+Interference is the mechanism that converts amplitudes into advantage. Because amplitudes can be negative, paths leading to a wrong answer can be made to cancel each other exactly, while paths leading to the right answer add constructively. Designing that cancellation for a specific problem structure is what a quantum algorithm is. This also explains why quantum speedups are problem-specific rather than general: the algorithm must exploit mathematical structure in the problem that makes the right interference pattern constructible. Random problems, unstructured data, and most everyday software have no such structure to exploit.
+
+## Shor and Grover: the two famous algorithms
+
+Shor's algorithm, published in 1994, factors large integers exponentially faster than the best known classical methods, by reducing factoring to finding the period of a function and using the quantum Fourier transform to extract that period through interference. Its importance is not factoring itself but what depends on factoring being hard: RSA encryption, and relatedly the discrete logarithm problems behind much of today's public-key cryptography. A large, error-corrected quantum computer running Shor's algorithm would break those systems. That conditional — large and error-corrected — carries enormous weight, as we will see below.
+
+Grover's algorithm searches an unstructured space quadratically faster: finding a marked item among N possibilities takes roughly the square root of N steps instead of N. That is a real but modest speedup, and it is provably the best possible for unstructured search. It would halve the effective key length of symmetric encryption, which is why doubling key sizes is considered an adequate defence there, unlike the public-key case. Between them, Shor and Grover illustrate the spectrum: exponential advantage for specially structured problems, quadratic for generic search, and nothing for most of what computers actually do all day.
+
+Quantum simulation is the third pillar, and arguably the most scientifically promising. Simulating molecules and materials is exponentially hard classically because nature is quantum; a quantum computer simulates them natively. Drug discovery, catalysts, batteries, and fertiliser production all involve molecular energies that classical approximations handle poorly. If quantum computing delivers a transformative application first, many researchers expect it to be here rather than in optimisation or machine learning, where claimed advantages have repeatedly shrunk as classical algorithms improved.
+
+## Error correction: the price of reliability
+
+Quantum states decohere, gates misfire, and measurement itself is imperfect, so errors are not an edge case but the central engineering problem. Classical error correction copies bits and votes. Quantum error correction cannot copy an unknown state, so instead it encodes one logical qubit across many entangled physical qubits and measures error syndromes — checks that reveal what went wrong without revealing the encoded data. Surface codes, the leading approach, arrange physical qubits in a grid and tolerate error rates below roughly one percent, at the cost of enormous overhead: thousands of physical qubits per logical qubit at realistic error rates.
+
+This overhead is why headline qubit counts mislead. A machine with a thousand noisy physical qubits may encode zero useful logical qubits, while a smaller machine with better fidelity might encode a few. The field's progress is better tracked by logical error rates and the number of logical qubits that can run deep circuits than by raw physical counts in press releases. Recent experiments have crossed the threshold where adding qubits to a code reduces the logical error rate instead of increasing it, which is the foundational milestone fault tolerance requires, but scaling from a handful of logical qubits to the thousands needed for Shor's algorithm on real keys remains a vast engineering programme.
+
+<Callout title="Physical qubits are not logical qubits" tone="orange">
+Breaking RSA-2048 is estimated to need millions of physical qubits running for hours with full error correction. Today's largest machines have on the order of a thousand noisy physical qubits and no deep fault-tolerant circuits. Comparing those numbers directly is the fastest way to see why timelines are measured in years to decades, not product cycles.
+</Callout>
+
+## NISQ: what today's machines can and cannot do
+
+Current devices are described as NISQ machines: noisy intermediate-scale quantum. They have tens to around a thousand qubits, no full error correction, and circuits limited to modest depth before noise overwhelms signal. Researchers use them to explore variational algorithms, where a classical optimiser tunes a shallow quantum circuit, quantum chemistry demonstrations on small molecules, and error mitigation techniques that statistically correct for noise rather than eliminating it. These are scientifically valuable experiments, and the hardware improves steadily, but no NISQ machine has delivered a commercially decisive advantage over a good classical algorithm on a problem customers pay to solve. Claims of quantum advantage so far concern contrived sampling tasks designed to be hard classically, not useful computations.
+
+## Post-quantum cryptography: acting before the threat arrives
+
+Because encrypted data can be recorded today and decrypted later once a capable machine exists — the harvest now, decrypt later threat — migration to post-quantum cryptography cannot wait for the machine. NIST completed a multi-year standardisation process selecting algorithms based on lattice and other mathematical problems believed hard for both classical and quantum computers, and major browsers, messaging apps, and cloud providers have begun deploying them, often in hybrid combination with classical algorithms. For practitioners the tasks are concrete: inventory where public-key cryptography is used, prefer libraries that support the new standards, and design systems so algorithms can be swapped without redesign. Crypto-agility, not panic, is the correct response.
+
+## Realistic timelines and pitfalls
+
+The pitfalls for readers of quantum news are consistent. Qubit counts without fidelity are marketing. Speedups claimed against weak classical baselines evaporate when better classical algorithms appear, as has happened repeatedly in optimisation and machine learning. Quantum will not speed up ordinary software, databases, or web servers, and it will not try every password simultaneously. Conversely, dismissing the field ignores that error correction has crossed its key threshold in the laboratory and that simulation of quantum systems is a genuine, principled advantage. Hold both thoughts: the physics is real and the engineering is hard, and the distance between a demonstration and a dependable machine is where the next decade of work lives.
+
+## Key takeaways
+
+- A qubit is described by amplitudes for 0 and 1; measurement returns one outcome with probability given by the squared amplitude, destroying the rest of the state.
+- Superposition alone is not usable parallelism — interference, cancelling wrong answers and amplifying right ones, is the mechanism behind every quantum speedup.
+- Entanglement creates joint states with no independent description, and is the resource that makes quantum computation more than classical probability.
+- Shor's algorithm threatens RSA-style public-key cryptography on a large error-corrected machine; Grover gives only a quadratic search speedup; quantum simulation may be the most valuable application.
+- Error correction encodes one logical qubit in many physical qubits, so raw qubit counts mislead; logical error rates are the metric that matters.
+- Today's NISQ machines are research instruments without decisive commercial advantage, limited by noise, decoherence, and gate fidelity.
+- Post-quantum cryptography migration should proceed now because of harvest now, decrypt later, with crypto-agility as the practical goal.
+
+<ToolLinks tools={[{name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through the exponents and probabilities behind qubit counts'}, {name:'Binary Hex Text Converter',url:'https://meridianparagon.com/binary-hex-text-converter',note:'Convert between the binary values classical bits represent'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate random numbers for sampling and simulation experiments'}, {name:'Password Generator',url:'https://meridianparagon.com/password-generator',note:'Create long random passwords that resist brute force search'}, {name:'SHA Hash Generator',url:'https://meridianparagon.com/sha-hash-generator',note:'Hash data with the algorithms post-quantum systems still rely on'}]} />
