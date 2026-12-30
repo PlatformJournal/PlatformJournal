@@ -1,0 +1,104 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every navigation app, strategy game, and warehouse robot answers the same question many times a second: given where I am and where I want to be, what is the cheapest route between them? The map may be a road network with millions of intersections, a grid of tiles in a game, or a graph of states in a puzzle. The two algorithms that dominate this problem are Dijkstra's algorithm, published by Edsger Dijkstra in 1959, and A* (pronounced A-star), published by Peter Hart, Nils Nilsson, and Bertram Raphael in 1968. Dijkstra explores outward from the start in order of increasing cost until it reaches the goal. A* does the same thing but uses an estimate of the remaining distance to steer the exploration toward the goal, often examining far fewer places. Understanding both, and exactly when each is correct, is foundational knowledge for anyone building maps, games, robotics, or network routing.
+
+## The graph model underneath everything
+
+Both algorithms work on a graph: a set of nodes connected by edges, where each edge has a non-negative cost or weight. In a road network, nodes are intersections and edges are road segments weighted by travel time. In a grid game, nodes are cells and edges connect neighbouring cells, weighted by movement cost, so mud might cost more than a road and a wall might have no edge at all. The algorithms only need neighbours and edge costs.
+
+Three quantities matter for every node. The value g is the known cost of the cheapest path found so far from the start to that node. The value h, used only by A*, is a heuristic estimate of the remaining cost from that node to the goal. Their sum f = g + h estimates the total cost of a complete route passing through that node. Dijkstra orders its exploration by g alone, which is equivalent to A* with h equal to zero everywhere. In short, A* is Dijkstra plus informed guidance.
+
+<Callout title="The one-sentence summary">
+Dijkstra expands nodes in order of distance from the start, guaranteeing the cheapest route; A* expands nodes in order of distance from the start plus an estimate to the goal, keeping the guarantee when the estimate never overstates the true remaining cost.
+</Callout>
+
+It also helps to distinguish the frontier from the settled set. The frontier, usually stored in a priority queue, contains nodes that have been discovered but not yet finalised. The settled or closed set contains nodes whose cheapest distance is already known for certain. The algorithm repeatedly removes the most promising node from the frontier, settles it, and uses it to improve estimates for its neighbours. That improvement step is called relaxation.
+
+## Dijkstra step by step: priority queue and relaxation
+
+Dijkstra begins by setting the distance of the start node to zero and every other distance to infinity, then places the start in a priority queue ordered by distance. At each step it extracts the node u with the smallest tentative distance. Because every edge cost is non-negative, no alternative route to u can be cheaper than the value just extracted: any other route would have to leave the frontier through a node whose distance is at least as large, and then add non-negative costs. So u is settled permanently. The algorithm then relaxes each outgoing edge from u to a neighbour v: if going through u gives v a smaller distance than currently recorded, the record is updated, the parent pointer of v is set to u for later path reconstruction, and v is inserted into the queue or its priority is decreased.
+
+```text
+dist[start] = 0; all other dist = infinity
+push (0, start) into priority queue
+while queue is not empty:
+    u = pop node with smallest dist
+    if u already settled: continue
+    settle u
+    for each edge (u, v) with cost w:
+        if dist[u] + w < dist[v]:
+            dist[v] = dist[u] + w
+            parent[v] = u
+            push (dist[v], v)
+```
+
+The priority queue is the engine of the algorithm, and its implementation decides the running time. With a binary heap, each extraction and insertion costs logarithmic time, giving overall complexity roughly O((V + E) log V) for V nodes and E edges. A common practical trick is lazy deletion: instead of decreasing a key in place, push a fresh entry whenever a distance improves, and ignore stale entries when they surface, as the pseudocode above does with the settled check.
+
+## Why Dijkstra is correct, and when it breaks
+
+The correctness proof is a clean invariant argument. Maintain the claim that when a node is extracted from the queue, its recorded distance equals the true shortest distance from the start. Suppose for contradiction that some extracted node u actually had a cheaper path. Consider the first node x on that cheaper path that is not yet settled at the moment u is extracted. The predecessor of x on the path is settled, so relaxation from that predecessor would already have given x a distance no larger than the cost of the path up to x, which is no larger than the full cheaper path to u because remaining edges are non-negative. Therefore x sits in the queue with a key smaller than the key of u, contradicting the choice of u as the minimum. Hence no cheaper path exists, and the invariant holds by induction over extractions.
+
+<Callout title="Negative edges break the guarantee" tone="orange">
+Dijkstra relies entirely on non-negative edge costs. A single negative edge can make a settled node reachable more cheaply later, silently producing wrong answers. If costs can be negative, use Bellman-Ford or a potentials-based reweighting instead.
+</Callout>
+
+Negative edges destroy the argument because a route that looks expensive now could become cheap later after traversing a negative edge, so settling nodes early is unsafe. The Bellman-Ford algorithm handles negative edges by relaxing every edge repeatedly, V minus one rounds in the worst case, which is far slower but correct, and it can also detect negative cycles that make shortest paths undefined. In most pathfinding settings costs such as time and distance are naturally non-negative, so Dijkstra and A* remain the right tools.
+
+## A* and the power of a heuristic
+
+Dijkstra explores in all directions equally, like ripples from a stone, even when the goal lies in one known direction. A* adds the heuristic h to prioritise nodes that appear to lead toward the goal, ordering the queue by f = g + h. On a map, h might be the straight-line distance to the destination; on a grid, the Manhattan distance when movement is four-directional, or the octile distance when diagonals are allowed. With a good heuristic, the search becomes a focused beam rather than an expanding circle, often settling a small fraction of the nodes Dijkstra would touch.
+
+Two properties of h determine whether A* stays optimal. A heuristic is admissible if it never overestimates the true remaining cost for any node. Straight-line distance is admissible for road travel because no road is shorter than the crow flies. A heuristic is consistent, also called monotone, if it obeys a local triangle inequality: h(u) is at most the cost of edge u to v plus h(v), for every edge. Consistency implies admissibility, and it gives the stronger guarantee that the first time A* settles a node, its g value is final, so no node ever needs to be reopened. Most natural distance heuristics on grids and maps are consistent, which is why A* in games is both fast and optimal.
+
+If h overestimates, A* may return a suboptimal path, but it usually returns one faster. Weighted A* deliberately multiplies h by a factor greater than one to trade a bounded amount of optimality for speed, a common choice in real-time games where a slightly longer path is invisible to players but a frame hitch is not.
+
+## A worked grid example
+
+Consider a small grid where moving to an orthogonal neighbour costs 1, some cells are walls, and the start S and goal G sit as shown. Dijkstra would expand cells in rings of increasing distance, settling many cells behind and beside the start that plainly lead away from the goal. A* with Manhattan distance prefers cells that reduce the remaining row and column gap, so its frontier hugs a corridor toward G and only detours when walls block the direct line.
+
+```text
+. . . # G
+. # . # .
+S # . . .
+. # # # .
+. . . . .
+```
+
+From S, the only moves are up, down, or left along the third row, because a wall blocks the right. A* first explores upward, finds the top-left region, but the wall column at the fourth position blocks entry to G from the left on the top row. It then works down and around through the bottom rows, across the third row, and up the right side to G. The key point is what A* does not do: it barely explores the bottom-left corner beyond what is needed to pass through, because those cells have large h values and sink in the queue. Dijkstra, by contrast, settles essentially every reachable cell whose distance is less than the final route cost, which on an open grid is most of the map.
+
+| Aspect | Dijkstra | A* with consistent heuristic | Weighted A* |
+| --- | --- | --- | --- |
+| Queue order | g, cost so far | g + h | g + W times h, W above 1 |
+| Needs a goal | No, finds all distances | Yes, one target | Yes, one target |
+| Optimal path | Guaranteed, non-negative costs | Guaranteed | Within a factor related to W |
+| Nodes explored | All within final cost radius | Usually far fewer | Fewest, greedy toward goal |
+| Typical use | Routing tables, many targets | Games, maps, robotics | Real-time games, large grids |
+
+## Variants that scale further
+
+Several refinements matter at larger scales. Bidirectional search runs Dijkstra or A* from both start and goal simultaneously and stops when the frontiers meet, which can reduce the explored area dramatically because two small circles cover less area than one large one; the termination condition needs care to preserve optimality. Jump Point Search exploits the symmetry of uniform-cost grids, skipping over long straight stretches and only expanding at points where a turn could matter, giving large speedups in grid games with no preprocessing. Contraction hierarchies take the opposite approach for road networks: they preprocess the graph by ordering nodes by importance and adding shortcut edges, so that queries become extremely fast, which is how continental-scale routing answers in milliseconds.
+
+Tie-breaking is a small detail with outsized effects. When many nodes share the same f value, as happens constantly on grids, preferring the node with larger g (equivalently smaller h) pushes the search deeper toward the goal and can cut expansions substantially.
+
+## Where these algorithms are used
+
+Road navigation combines contraction hierarchies or similar preprocessing with traffic-aware edge weights, and reruns queries as conditions change. Games use A* on navigation meshes rather than raw grids, where polygons replace cells and paths are smoothed afterwards so characters do not hug corners unnaturally. Robotics uses A* and its kinodynamic relatives to plan motions under turning and acceleration constraints, and replanning variants such as D* Lite update paths efficiently when sensors reveal new obstacles. Network routing protocols such as OSPF run Dijkstra inside every router to compute shortest paths through the autonomous system.
+
+## Pitfalls in practice
+
+The recurring mistakes are predictable. Using an inadmissible heuristic while assuming optimality produces subtly wrong routes. Forgetting that diagonal grid moves should cost about 1.414 rather than 1, while pairing them with Manhattan distance, both distorts paths and breaks admissibility; octile distance is the matching heuristic. Allowing corner cutting, where a diagonal move squeezes between two walls, creates paths that look impossible. Storing parents incorrectly, or reconstructing the path before the goal is settled rather than merely discovered, yields premature and possibly suboptimal routes: in A*, discovery is not proof, settlement is. Finally, floating-point costs can cause tiny inconsistencies in comparisons; where possible, scale costs to integers.
+
+When the goal is unreachable, A* explores the entire reachable component before concluding failure, so production systems often add expansion limits.
+
+## Key takeaways
+
+- Dijkstra settles nodes in order of distance from the start using a priority queue and edge relaxation, and is optimal for non-negative edge costs.
+- Its correctness rests on the invariant that the minimum frontier node cannot be reached more cheaply, which negative edges invalidate; Bellman-Ford handles that case.
+- A* orders the frontier by g + h, and an admissible, consistent heuristic preserves optimality while focusing the search toward the goal.
+- Manhattan distance suits four-directional grids, octile distance suits eight-directional grids, and straight-line distance suits maps.
+- Weighted A* trades bounded optimality for speed, which is often the right bargain in real-time settings.
+- Bidirectional search, Jump Point Search, contraction hierarchies, and landmark heuristics scale the same core idea to games and continental road networks.
+- Settle before trusting a path, match the heuristic to the movement model, and watch tie-breaking and memory on large grids.
+
+<ToolLinks tools={[{name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through heuristic and distance calculations by hand'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate random edge weights and test maps'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Estimate memory for frontier and distance tables'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Compare nodes explored between algorithm variants'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Create synthetic graph and grid test data'}]} />

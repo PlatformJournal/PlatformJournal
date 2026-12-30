@@ -1,0 +1,106 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every time you open a website, your packets cross networks owned by different companies, universities, and governments, none of which fully trusts or controls the others. There is no central switchboard for the internet, no global map updated by a single authority, and no master router deciding where traffic goes. Instead, tens of thousands of independently operated networks continuously tell each other which addresses they can reach and on what terms, and each one makes its own decisions about which offers to accept. The protocol that carries those conversations is BGP, the Border Gateway Protocol, and it is the reason the internet is a network of networks rather than one giant network.
+
+## Autonomous systems: the units of the internet
+
+The internet is divided into autonomous systems, usually shortened to ASes. An autonomous system is a network, or a collection of networks, under a single administrative control that presents a consistent routing policy to the outside world. An internet service provider is an AS. So is a large cloud provider, a university, a content delivery network, or a big enterprise with its own address space. Each AS is identified by an Autonomous System Number, or ASN, allocated through regional internet registries. The original ASN space was sixteen bits; today thirty-two-bit ASNs are common, written either as a plain number or in dotted notation.
+
+An AS announces reachability for blocks of IP addresses called prefixes, written in CIDR notation such as 203.0.113.0/24. A prefix says, in effect, addresses beginning with these bits can be delivered to me. Other networks propagate that announcement, adding their own ASN to the path as it travels, so distant networks learn not just that a destination exists but a sequence of networks that claim to lead there. Routers then forward packets hop by hop, each network handing traffic to the next network on the path it has chosen.
+
+<Callout title="The one-sentence summary">
+BGP is the protocol by which autonomous systems advertise which IP prefixes they can reach, through which neighbouring networks, and under what policy, so that each network can independently choose a path for every destination.
+</Callout>
+
+## eBGP and iBGP: two flavours of the same protocol
+
+BGP sessions come in two forms. External BGP, or eBGP, runs between routers in different autonomous systems. It is how a network learns about the rest of the internet and how it advertises its own prefixes to neighbours. Internal BGP, or iBGP, runs between routers inside the same AS, distributing externally learned routes to internal routers that need them, so that traffic entering the network anywhere can be forwarded toward the correct exit point.
+
+## A path-vector protocol, not a distance protocol
+
+Older routing protocols mostly advertised distances: I can reach this destination in five hops. BGP instead advertises the whole path. Each announcement carries the AS-PATH, the ordered list of autonomous systems the announcement has traversed. If a router sees its own ASN already in the path, it rejects the route, because accepting it would create a loop. This simple rule gives BGP its loop detection and much of its character.
+
+Path-vector design has deep consequences. Because the full path is visible, an operator can make decisions based on which networks traffic will cross, avoiding a competitor, preferring a cheap transit provider, or keeping traffic within a country. Because each AS appends itself as announcements propagate, the path also records a kind of provenance, although historically nothing verified that the record was honest. And because routes are chosen by policy rather than by a single global metric, there is no guarantee that two networks agree on the best path, or even that the path from A to B resembles the path from B to A. Asymmetric routing is normal on the internet.
+
+A route announcement is also more than a path. It carries attributes, some mandatory and some optional, that describe the route and influence selection. Understanding those attributes is understanding how operators actually steer traffic.
+
+## Attributes and policy: where business meets routing
+
+BGP is a policy protocol wearing a routing protocol's clothes. The attributes attached to a route, and the local rules that rank them, encode commercial relationships: who pays whom for transit, who peers settlement-free, which customers get priority, and which paths are only for backup.
+
+| Attribute | Set by | Scope | Typical use |
+| --- | --- | --- | --- |
+| AS-PATH | Each AS along the way | Global | Loop detection and path length comparison |
+| NEXT-HOP | Advertising router | Neighbour or AS | Where packets are actually sent next |
+| LOCAL-PREF | Receiving AS | Internal only | Expressing the AS-wide preference among exits |
+| MED | Advertising AS | Neighbouring AS only | Suggesting the preferred entry point into an AS |
+| COMMUNITY | Anyone along the path | Propagated as agreed | Tagging routes to trigger actions elsewhere |
+| ORIGIN | Originating AS | Global | How the route entered BGP, largely historical |
+
+LOCAL-PREF, or local preference, is the workhorse of outbound policy. When an AS receives the same prefix from several neighbours, it stamps each route with a local preference value, and higher wins. A network might set a high local preference on routes from a cheap provider, a medium value on settlement-free peering, and a low value on an expensive backup link. Because local preference is shared internally through iBGP, the whole AS consistently prefers the same exit, which keeps traffic engineering coherent.
+
+MED, the multi-exit discriminator, works in the opposite direction. When one AS connects to another at several points, MED lets it suggest which entry point the neighbour should prefer, with lower values preferred. It is only a suggestion, compared only between routes from the same neighbouring AS by default, and the receiving network may ignore or override it. Inbound traffic engineering is generally harder than outbound, because you control your announcements but not your neighbour's choices. Operators also use AS-path prepending, deliberately repeating their own ASN in an announcement to make a path look longer and therefore less attractive, as a blunt tool for shifting inbound traffic to another link.
+
+Communities are tags attached to routes, conventionally written as two numbers separated by a colon, that request or signal treatment. Well-known communities can mark a route as not to be advertised beyond certain boundaries. Providers publish community values that let customers request actions such as lowering local preference in a region, prepending, or blackholing a prefix under attack. Communities turn BGP into a remote-control channel for policy, which is powerful and, when accepted carelessly, dangerous.
+
+```text
+Typical outbound policy, in plain language:
+
+routes from cheap transit      -> local-pref 200
+routes from settlement-free peer -> local-pref 150
+routes from expensive backup    -> local-pref 50
+customer routes                 -> always accept, prefer highly
+default route from anyone       -> reject unless explicitly agreed
+```
+
+## How a router picks one path
+
+A busy border router may hold several routes to the same prefix: one from each neighbour that announced it, plus internal copies. BGP must select a single best path to install in the forwarding table and to advertise onwards. Although implementations vary in detail, the classic decision process compares routes in a fixed order, stopping at the first attribute that differs.
+
+Roughly, the order is: prefer the highest local preference; prefer locally originated routes; prefer the shortest AS-PATH; prefer the lowest origin type; prefer the lowest MED, when comparing routes from the same neighbouring AS; prefer eBGP-learned routes over iBGP-learned ones; prefer the route whose next hop is closest in the interior protocol; and finally break ties by router identifiers and neighbour addresses for stability. Before any of that, a route whose next hop is unreachable is not eligible at all.
+
+<Callout title="Policy beats distance" tone="orange">
+In BGP, local preference is compared before AS-path length. A longer path through a preferred provider routinely beats a shorter path through a dispreferred one, by design. The internet optimises for each operator's policy, not for global shortest paths.
+</Callout>
+
+## Convergence: how change ripples outward
+
+When a link fails or a new prefix is announced, updates propagate from neighbour to neighbour. Each router re-runs its selection, possibly chooses a new best path, and advertises the change onwards. This process is called convergence, and for the global internet it typically settles in seconds to minutes, although pathological cases can churn far longer. During convergence, different networks temporarily hold different views, packets may take odd detours, and some destinations may be briefly unreachable.
+
+## Anycast: one address, many places
+
+BGP makes a neat trick possible. The same prefix can be announced from many locations at once, a technique called anycast. Each network's routers simply choose the path they consider best, which usually means the nearest instance in routing terms. Queries to a well-known anycast address therefore land at a nearby server without the client doing anything clever. The Domain Name System root servers and many large content and security services rely on anycast for both performance and resilience: if one site fails and withdraws its announcement, traffic naturally shifts to the remaining sites.
+
+## Hijacks, leaks, and the trust problem
+
+BGP's original design trusted announcements. Any AS could announce any prefix, and neighbours would generally believe it if the path looked attractive. That trust enables two classic failures. A route hijack occurs when a network announces a prefix it does not own, diverting traffic toward itself, whether through malice or a typing mistake. A route leak occurs when a network propagates routes beyond their intended scope, for example advertising routes learned from one provider to another provider, accidentally offering itself as transit between them and attracting traffic it cannot handle.
+
+The symptoms are similar: traffic goes to the wrong place, performance collapses, or destinations vanish. Because selection prefers certain attributes, a hijack announcing a more specific prefix, a longer slice of someone else's address block, is especially effective, since forwarding always prefers the most specific matching prefix regardless of path. Defences therefore start with filtering: customers may announce only their registered prefixes, more-specifics are accepted only within agreed limits, and global routing tables are monitored by public collectors that let operators see announcements as the rest of the world sees them.
+
+## RPKI and route origin validation
+
+The main cryptographic defence is the Resource Public Key Infrastructure, RPKI. Address holders can publish Route Origin Authorisations, signed statements saying which ASN may originate a given prefix and up to what prefix length. Routers performing route origin validation, ROV, check incoming announcements against this data and classify them as valid, invalid, or not found. Many large networks now drop invalid announcements, which blunts the most common hijacks, where the wrong ASN originates a prefix.
+
+## Lessons from famous outages
+
+Public post-mortems of major incidents repeat the same themes. A configuration error advertises a huge set of prefixes to a provider, which accepts and propagates them, and traffic for much of the internet funnels into a network that cannot carry it. A provider withdraws its own announcements during maintenance, and because its DNS and internal tools depend on the same network, recovery becomes far harder than the original mistake. A more-specific announcement diverts traffic for a popular service through a distant country, raising questions that monitoring data can answer only after the fact.
+
+The general lessons are consistent. Filter what customers may announce, and filter what you accept from everyone. Limit prefix counts per session so a neighbour's mistake cannot flood your table. Validate origins with RPKI and drop invalids. Keep management access independent of the network you might break. Monitor your prefixes from outside collectors, because the view from inside can look fine while the world sees something else. And rehearse withdrawals and rollbacks, since the moment of an incident is the wrong time to discover that a change cannot be undone quickly.
+
+## Why BGP endures
+
+BGP is, by modern standards, an odd protocol: policy-driven, trust-heavy, slow to converge in the worst case, and held together by operational convention. It also scales to a global system with no central authority, lets every operator express real commercial constraints, and has absorbed decades of growth in prefixes, traffic, and participants. Every proposed replacement has faced the same obstacle: the internet is not one network that can be re-engineered, but a federation that must keep working while it changes.
+
+## Key takeaways
+
+- The internet is a federation of autonomous systems, each advertising IP prefixes and choosing paths independently under its own policy.
+- eBGP exchanges routes between autonomous systems, while iBGP distributes them internally, often through route reflectors.
+- BGP is a path-vector protocol: the AS-PATH provides loop detection and lets operators reason about which networks traffic will cross.
+- Local preference, MED, communities, and prepending encode commercial relationships, and policy outranks path length in route selection.
+- Convergence propagates changes neighbour to neighbour, with filtering and damping providing most of the stability.
+- Anycast announces one prefix from many sites so BGP naturally delivers traffic to a nearby instance.
+- Hijacks and route leaks exploit BGP's historic trust; RPKI route origin validation, strict filtering, prefix limits, and monitoring are the layered defences.
+- Famous outages teach consistent lessons: filter customers, cap sessions, keep independent management access, and watch your prefixes from the outside.
+
+<ToolLinks tools={[{name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'Check DNS records for a domain before debugging reachability'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Look up details about an IP address and its network'}, {name:'Subnet Calculator',url:'https://meridianparagon.com/subnet-calculator',note:'Work out CIDR ranges and prefix boundaries accurately'}, {name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Test whether a host and port respond from outside'}, {name:'What Is My IP',url:'https://meridianparagon.com/what-is-my-ip',note:'See the public address your traffic appears to come from'}]} />

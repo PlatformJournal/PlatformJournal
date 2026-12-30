@@ -1,0 +1,105 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+If you enter a machine learning competition built on tabular data, or you ask a practitioner what model they would try first on a spreadsheet of customers, transactions, or sensor readings, the answer is very often some form of gradient boosting. Libraries such as XGBoost, LightGBM, and CatBoost have dominated this territory for more than a decade, not because they are fashionable, but because they are consistently hard to beat when the input is rows and columns rather than images, audio, or free text. The idea underneath is surprisingly simple: build many weak decision trees in sequence, each one correcting the mistakes of the ensemble so far, and add their predictions together.
+
+Gradient boosting was formalised by Jerome Friedman around 2001, building on earlier boosting work by Freund, Schapire, and others. Its central insight is that boosting can be understood as gradient descent, except that the thing being optimised is not a vector of weights but a function itself. Each new tree is a step downhill in function space. Once you see the algorithm that way, the learning rate, the loss function, and the regularisation knobs all fall into place.
+
+## A quick recap of decision trees
+
+A decision tree predicts by asking a sequence of yes or no questions about features. Is age greater than forty? Is income below a threshold? Each internal node splits the data into two groups, and each leaf stores a prediction, usually the average target value of the training rows that land there for regression, or class proportions for classification. Trees are attractive because they handle mixed feature types, capture interactions automatically, are invariant to monotone rescaling of a feature, and need little preprocessing.
+
+A single deep tree, grown until its leaves are nearly pure, will memorise the training data and generalise poorly. A single shallow tree, often called a stump or weak learner, generalises but is too crude to capture much structure. Tree ensembles exist to get the best of both worlds. How you combine many trees, however, matters enormously, and that is where bagging and boosting part company.
+
+## Bagging versus boosting
+
+Bagging, short for bootstrap aggregating, trains many trees independently on resampled versions of the data and averages them. Random forests add a further twist: at each split, only a random subset of features is considered. The trees are deep, individually low bias but high variance, and averaging cancels much of that variance. Because the trees do not depend on one another, bagging is naturally parallel and relatively forgiving of hyperparameters.
+
+Boosting takes the opposite approach. Trees are trained sequentially, each one deliberately focused on what the current ensemble still gets wrong. The individual trees are shallow, often depth three to eight, and therefore high bias but low variance. Adding many of them, each making a small correction, gradually reduces bias. The price is that the sequence can also chase noise if it runs too long, so boosting needs more careful control of capacity.
+
+| Aspect | Bagging and random forests | Gradient boosting |
+| --- | --- | --- |
+| Tree training | Independent, in parallel | Sequential, each depends on the last |
+| Typical tree depth | Deep | Shallow to moderate |
+| Main effect | Reduces variance | Reduces bias, then variance if controlled |
+| Sensitivity to noise | Relatively robust | Can overfit noisy labels |
+| Tuning burden | Low | Higher, but often more accurate |
+
+Neither family is universally better. Random forests remain an excellent, low effort baseline, especially with noisy data or little tuning time. But on clean tabular problems with enough rows, a well tuned gradient boosting model usually edges ahead, which is why it is the default in so many production systems for ranking, fraud detection, click prediction, and risk scoring.
+
+## Residuals and gradient descent in function space
+
+Start with the simplest case, regression with squared error loss. The ensemble begins with a constant prediction, typically the mean of the target. For each training row, the residual is the difference between the true value and the current prediction. The first tree is trained to predict those residuals from the features. Its output, scaled by a small learning rate, is added to the ensemble. Then residuals are recomputed, a second tree fits the new residuals, and so on. Each tree is literally modelling the remaining error.
+
+The generalisation to other losses is where the gradient viewpoint earns its name. For any differentiable loss function, such as log loss for classification or absolute error for robust regression, we can compute, for each training example, the negative gradient of the loss with respect to the current prediction. These values are called pseudo-residuals. Fitting a tree to them by least squares finds a direction in function space that reduces the loss, and adding a scaled version of that tree is a gradient descent step. Squared error is the special case where pseudo-residuals are exactly ordinary residuals.
+
+```text
+F0(x) = constant minimising the loss
+for m in 1..M:
+    r_i = - gradient of loss(y_i, F(x_i)) with respect to F(x_i)
+    fit tree h_m to predict r_i from x_i
+    F(x) = F(x) + learning_rate * h_m(x)
+return F
+```
+
+Two subtleties matter in practice. First, the tree structure is chosen to fit pseudo-residuals, but the leaf values are often then re-optimised against the true loss, which improves accuracy for losses such as log loss. Second, the algorithm never needs the loss to be twice differentiable in a complicated way; modern implementations use second order information, gradients and Hessians, to choose splits and leaf values more precisely, as XGBoost popularised. The principle is unchanged: each tree is an approximate steepest descent step, constrained to be a shallow, axis aligned, piecewise constant function.
+
+<Callout title="The one-sentence summary">
+Gradient boosting builds an additive ensemble of shallow trees, where each new tree is fitted to the negative gradient of the loss, so the ensemble performs gradient descent in function space.
+</Callout>
+
+## Learning rate, shrinkage, and the number of trees
+
+The learning rate, also called shrinkage, controls how much each tree contributes. A learning rate of 0.3 lets each tree make large corrections and needs relatively few trees, but risks overshooting and fitting noise. A rate of 0.03 or 0.01 makes tiny corrections, needs many more trees, and usually generalises better, at the cost of training time and model size. This trade-off between learning rate and number of estimators is the single most important relationship to understand when tuning.
+
+In practice you fix a modest learning rate, often between 0.01 and 0.1, allow a generous maximum number of trees, and use early stopping on a validation set to halt when performance stops improving. Early stopping turns the number of trees into a data driven choice rather than a guess. It also provides a natural guard against the slow overfitting that boosting eventually exhibits: training loss keeps falling long after validation loss has turned upward.
+
+## XGBoost, LightGBM, and CatBoost
+
+The original algorithm was too slow for very large datasets, because finding the best split naively requires sorting feature values repeatedly. The modern libraries differ mainly in how they make training fast, how they regularise, and how they handle categorical features.
+
+XGBoost, released by Tianqi Chen and Carlos Guestrin in 2016, combined several ideas: a regularised objective that penalises the number of leaves and the magnitude of leaf weights, second order gradient information for split finding, sparsity aware split finding that learns a default direction for missing values, and a cache efficient approximate algorithm using quantile sketches. Its regularisation terms are explicit in the objective, so the model is discouraged from growing leaves that buy only tiny loss reductions.
+
+LightGBM, from Microsoft, focuses on speed at scale. It bins continuous features into histograms, typically at most 255 bins, so split finding becomes counting over bins rather than sorting raw values. It also grows trees leaf-wise, always splitting the leaf with the largest loss reduction, rather than level by level. Leaf-wise growth reaches lower loss with fewer leaves but can overfit small datasets if the maximum number of leaves is not controlled.
+
+CatBoost, from Yandex, is known for categorical features. Naively target encoding a category leaks the label and causes overfitting, especially for rare categories. CatBoost uses ordered target statistics, computed from rows that come earlier in a random permutation, so a row never contributes to its own encoding. It also uses oblivious trees, where the same split condition is applied across an entire level, which regularises the model and makes prediction fast.
+
+| Library | Signature ideas | Often chosen when |
+| --- | --- | --- |
+| XGBoost | Regularised objective, second order splits, missing value directions | You want a well understood, versatile default |
+| LightGBM | Histogram binning, leaf-wise growth, sampling tricks | Data is large and training speed matters |
+| CatBoost | Ordered target encoding, oblivious trees | Many categorical features, limited tuning time |
+
+## Hyperparameters and overfitting
+
+Gradient boosting has many knobs, but a handful dominate. Maximum depth or maximum leaves controls interaction order: depth two trees capture pairwise interactions, deeper trees capture higher order ones. Minimum child weight or minimum samples per leaf prevents leaves supported by a handful of rows. The learning rate and number of trees trade off as described. Subsample and column subsample fractions inject randomness. L1 and L2 penalties on leaf weights shrink predictions toward zero. Gamma, or minimum split gain, requires a split to earn its keep.
+
+<Callout title="Tune capacity before cleverness" tone="orange">
+Most disappointing gradient boosting results come from excessive capacity: trees too deep, leaves too small, or training continued past the validation optimum. Constrain depth, enforce a minimum leaf size, and use early stopping before reaching for exotic settings.
+</Callout>
+
+A sensible tuning order is to set a low learning rate with early stopping, search depth and minimum leaf size, then adjust subsampling and regularisation, and only then revisit the learning rate. Cross validation should respect the structure of the problem: random folds leak information when rows are grouped by customer or ordered in time, and time based splits are essential for forecasting like tasks. Leakage in validation produces hyperparameters that look brilliant offline and disappoint in production.
+
+## Feature importance and SHAP
+
+Because the ensemble is a sum of trees, several importance measures exist. Split count and total gain tally how often and how profitably each feature is used, but they are biased toward high cardinality features and say nothing about direction. Permutation importance shuffles a feature and measures the performance drop, which is model agnostic but can mislead when features are correlated.
+
+SHAP values, based on Shapley values from cooperative game theory, attribute each individual prediction to features in a way that sums to the difference from a baseline. For tree ensembles, TreeSHAP computes these efficiently and exactly. SHAP summary plots show both magnitude and direction, and local explanations help debug surprising predictions.
+
+## When deep learning wins and loses on tabular data
+
+It is reasonable to ask why neural networks, so dominant on images and language, have not simply taken over tabular data too. The short answer is that tables lack the structure deep learning exploits. Images have locality and translation invariance; text has sequential composition. A spreadsheet column order is arbitrary, features are heterogeneous in scale and meaning, and the target often depends on sharp thresholds and specific feature combinations, exactly what axis aligned trees represent naturally. Trees also handle missing values, uninformative features, and mixed types with little fuss, and they train quickly on modest hardware.
+
+Deep learning tends to win when the table is not really just a table: when rows link to text, images, or sequences that a network can embed; when there are very large numbers of rows and high cardinality entities whose embeddings can be learned; or when the data is generated by a smooth function that a network interpolates well. Modern tabular architectures such as FT-Transformer and TabNet have narrowed the gap, and research comparisons generally find gradient boosting still extremely competitive, especially at small and medium dataset sizes, with far less tuning and compute.
+
+## Key takeaways
+
+- Gradient boosting adds shallow trees sequentially, each fitted to the negative gradient of the loss, performing gradient descent in function space.
+- Bagging and random forests reduce variance with independent deep trees, while boosting reduces bias with dependent shallow trees and needs tighter capacity control.
+- The learning rate and number of trees trade off directly; use a modest rate with early stopping on a validation set.
+- XGBoost emphasises a regularised second order objective, LightGBM histogram binning and leaf-wise growth, and CatBoost ordered handling of categorical features.
+- Depth, minimum leaf size, subsampling, and leaf weight penalties are the hyperparameters that matter most, and validation must respect grouping and time structure.
+- Gain based importance is quick but biased; SHAP gives local, additive attributions without implying causation.
+- On ordinary tabular data, boosting remains a formidable baseline that deep learning beats mainly when embeddings, linked modalities, or very large scale enter the picture.
+
+<ToolLinks tools={[{name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out percentages for error rates and class balance'}, {name:'Average Mean Median Mode Calculator',url:'https://meridianparagon.com/average-mean-median-mode-calculator',note:'Check means and medians when exploring target distributions'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Evaluate logarithms and exponentials in loss calculations'}, {name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert tabular datasets into JSON for downstream tools'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Create synthetic rows to prototype a training pipeline'}]} />

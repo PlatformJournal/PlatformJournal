@@ -1,0 +1,95 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every program that creates a string, grows a list, or opens a connection asks for memory, and something must decide which bytes to hand out, remember that they are in use, and reclaim them later for reuse. That something is the memory allocator: the library behind malloc and free in C, new and delete in C++, and the allocation routines inside almost every language runtime. Allocators are invisible when they work well and catastrophic when they do not, causing slowdowns, memory bloat, and security holes that are notoriously hard to diagnose. This article explains how allocators actually work, from free lists and size classes to arenas and thread caches, and why modern allocators such as tcmalloc, jemalloc, and mimalloc are structured the way they are.
+
+## Stack, heap, and the malloc interface
+
+Programs use two main regions of memory. The stack holds function call frames and local variables; allocation there is just moving a pointer, and freeing happens automatically when a function returns, in strict last-in-first-out order. That discipline is extremely fast but rigid: stack objects cannot outlive their function, and their sizes are usually fixed at compile time. The heap is the flexible region managed by the allocator, where blocks of any size can be allocated and freed in any order and can live as long as needed. The price of that flexibility is bookkeeping.
+
+The classic interface is deliberately tiny. A call to malloc takes a size in bytes and returns a pointer to a block of at least that size, suitably aligned for any type, or a null pointer on failure. A call to free returns a block to the allocator; after that, the memory must not be touched. Variants include calloc, which zeroes the block, and realloc, which resizes one, possibly moving it. Behind this small interface, the allocator must satisfy several competing goals at once: speed, low memory overhead, good behaviour under many threads, resistance to fragmentation, and increasingly, security against exploitation. No design wins on every axis, which is why several major allocators coexist.
+
+<Callout title="The one-sentence summary">
+A memory allocator carves the heap into blocks, tracks which are free using size classes and free lists, splits and merges blocks to fight fragmentation, and uses per-thread caches and arenas so that concurrent programs do not serialise on a single lock.
+</Callout>
+
+Underneath, the allocator obtains memory from the operating system in large chunks, historically through the brk system call that extends the process data segment, and today mostly through mmap, which maps fresh pages into the address space. It then subdivides those chunks itself, because asking the kernel for every small object would be far too slow. When large regions become completely free, the allocator may return them to the operating system, though it often keeps them for reuse to avoid repeated mapping costs.
+
+## Size classes and free lists
+
+The simplest allocator design keeps a list of free blocks and searches it for one large enough, a strategy called first fit or best fit depending on the search rule. That works for teaching but degrades badly: searches lengthen, and repeatedly carving blocks to exact sizes leaves a rubble of odd-sized fragments. Modern allocators instead round every request up to one of a fixed set of size classes, for example 16, 32, 48, 64, 80, 96 bytes and so on, with spacing that grows for larger sizes. Each size class has its own free list, a linked list of currently unused blocks of exactly that class size. Allocation becomes: compute the size class, pop a block from its list. Freeing becomes: push the block back. Both are constant-time operations with no searching.
+
+```text
+allocate(size):
+    class = size_class_for(size)
+    if free_list[class] is not empty:
+        return pop(free_list[class])
+    return carve_new_block(class)
+
+free(ptr):
+    class = class_of_block(ptr)
+    push(free_list[class], ptr)
+```
+
+Rounding wastes some memory inside each block, called internal fragmentation, but buys speed and predictability. Well-designed size class tables keep that waste bounded, often to roughly a fixed percentage, while keeping the number of classes small enough that free lists stay warm in cache. The free list links themselves are frequently stored inside the free blocks, since a free block holds no user data, so the bookkeeping costs no extra memory at all. That trick, however, has security implications discussed later.
+
+## Splitting, coalescing, and fragmentation
+
+For large or irregular requests, allocators manage bigger regions by splitting and coalescing. When a free block is larger than needed, it is split into an allocated part and a smaller free remainder. When a block is freed, the allocator checks its physical neighbours in memory; if either neighbour is also free, they are coalesced into one larger free block. To make neighbour checks fast, classic designs such as the one in glibc store size information in headers before each block and in footers at the end of free blocks, a technique called boundary tags, so the previous block can be located immediately.
+
+Fragmentation is the enemy these mechanisms fight, and it comes in two forms. Internal fragmentation is waste inside allocated blocks, from size-class rounding and alignment padding. External fragmentation is waste between blocks: plenty of free memory exists in total, but it is scattered in pieces too small or wrongly placed to satisfy a new request. A long-running server that allocates many different sizes in interleaved lifetimes can fragment until its resident memory is several times its live data. Size classes, segregation of objects by size, and prompt coalescing all reduce external fragmentation, because blocks of the same class are interchangeable and freed neighbours merge back into usable spans.
+
+| Concept | What it means | Main mitigation |
+| --- | --- | --- |
+| Internal fragmentation | Unused bytes inside an allocated block | Finer size classes, balanced against speed |
+| External fragmentation | Free memory scattered in unusable pieces | Size segregation, coalescing, arenas |
+| Splitting | Carving a large free block into pieces | Leaves a remainder for later requests |
+| Coalescing | Merging adjacent free blocks on free | Boundary tags to find neighbours quickly |
+| Alignment padding | Gaps so addresses meet type requirements | Size classes that are multiples of alignment |
+
+## Alignment and metadata
+
+Returned pointers must be aligned, typically to 16 bytes on 64-bit platforms, so that any built-in type, including vector types, can be stored there. Alignment is not a courtesy; misaligned accesses can be slow or fault on some architectures, and many data structures quietly assume low bits of pointers are zero and pack flags into them. Allocators therefore choose size classes and block layouts that preserve alignment automatically, and offer special aligned-allocation functions for larger requirements such as page or cache-line alignment.
+
+Metadata placement is a key design choice. Some allocators put a header immediately before each block recording its size and state, which makes free fast but places allocator data adjacent to user data, where a buffer overflow can corrupt it. Others keep metadata in separate structures, indexed by page or region, so user overflows cannot reach it. Page-based designs go further: each page or span is dedicated to blocks of a single size class, so the size of any block can be derived from which page its address falls in, with no per-block header at all. That approach underlies tcmalloc and mimalloc and improves both speed and robustness.
+
+## Arenas and thread caches
+
+A single global free list guarded by a lock becomes a bottleneck the moment a program uses many threads, because every allocation and free serialises. The first fix was arenas: multiple independent heap regions, each with its own lock and free lists, with threads assigned to arenas so contention drops. glibc uses arenas in this way, creating additional ones as contention is detected, up to a limit. Arenas reduce locking but can increase memory use, since free memory stranded in one arena cannot serve allocations in another.
+
+The more effective fix is the thread cache. Each thread keeps small private free lists for common size classes, so the overwhelming majority of allocations and frees touch only thread-local data and take no lock at all. When a thread cache runs dry it refills in batches from a central structure; when it grows too large it returns batches. Batching amortises synchronisation and improves cache locality. tcmalloc pioneered this design at Google, jemalloc adopted related ideas with a focus on fragmentation control and profiling, and mimalloc refined it with free lists sharded in ways that make freeing memory allocated by another thread still cheap, a case that hurts many designs because objects are often freed by a different thread than the one that created them.
+
+<Callout title="Freeing is where allocators earn their keep" tone="orange">
+Allocation gets the attention, but free is the hard direction: it must identify the size class, possibly merge neighbours, return memory across threads, and decide what to give back to the operating system, all without corrupting the heap if the program has already made a mistake.
+</Callout>
+
+## Large allocations and the mmap threshold
+
+Very large requests bypass the normal machinery. Above a threshold, commonly 128 kilobytes in glibc by default and adjustable, the allocator maps dedicated pages directly with mmap and unmaps them on free. This avoids fragmenting the main heap with huge blocks and returns memory to the operating system immediately. The trade-off is cost: mapping and unmapping involve kernel work and page-table updates, and repeatedly allocating and freeing just above the threshold can be surprisingly slow, a classic performance cliff. Allocators therefore adapt the threshold dynamically in some implementations, and application developers sometimes tune it deliberately. Conversely, memory freed into the main heap may not return to the operating system at all, which is why a process can show high resident memory long after its live data shrank; functions such as malloc_trim exist to force the issue.
+
+## Security: use-after-free, double free, and hardening
+
+Allocator bugs and misuse are a rich source of exploitable vulnerabilities. Use-after-free occurs when a program keeps using a block after freeing it; if the block is reallocated for another purpose, the stale pointer now aliases live data of a different type, which attackers exploit to gain control. Double free, freeing the same block twice, can corrupt free lists so that a later allocation returns a pointer to attacker-chosen memory. Heap buffer overflows overwrite neighbouring blocks or metadata. Because free-list links stored inside free blocks are attacker-controllable after a use-after-free, modern allocators encode or encrypt those pointers, validate sizes and alignments on free, detect double frees, randomise layout, and quarantine recently freed blocks before reuse.
+
+Some hardened allocators go further, isolating allocations by type or call site into separate regions so that an overflow or use-after-free cannot easily reach sensitive objects. Metadata separation, pointer encoding, and sanity checks are now expected features.
+
+## How garbage collection differs
+
+Languages with garbage collection, such as Java, Go, and JavaScript, still allocate from a heap, but reclamation is automatic: the runtime periodically determines which objects are reachable from roots such as stacks and globals, and reclaims the rest. Allocation in such systems is often just bumping a pointer in a young-generation region, which is extremely fast, and copying collectors also compact live objects, eliminating external fragmentation. The costs are pause times or concurrent collector overhead, and less precise control over when memory is released. Manual allocators give deterministic, immediate reuse and no collector pauses, at the risk of leaks, double frees, and use-after-free. Neither model is universally better; they are different points on the spectrum of who proves an object is dead, the programmer or the runtime.
+
+## Pitfalls and tuning in practice
+
+Several practical lessons recur. Measuring live bytes is not enough; what matters is resident memory, which includes fragmentation, caches, and retained free space, so allocator statistics and heap profiling tools are essential before tuning. Swapping in jemalloc, tcmalloc, or mimalloc is often a one-line deployment change that can materially change both speed and memory footprint, for better or worse depending on workload, so it should be benchmarked rather than assumed. Object pooling in application code frequently duplicates what thread caches already do, while adding lifetime bugs; it helps mainly when construction is expensive, not merely allocation. Finally, leaks in long-running processes often turn out to be fragmentation or retained arenas rather than truly lost blocks, and the remedies differ, which is why diagnosis must come before fixes.
+
+## Key takeaways
+
+- The stack is fast but rigid; the heap, managed by the allocator behind malloc and free, trades bookkeeping for flexible lifetimes and sizes.
+- Size classes with per-class free lists make common allocations constant-time, at the cost of bounded internal fragmentation.
+- Splitting and coalescing with boundary tags fight external fragmentation, where free memory exists but in unusable pieces.
+- Alignment and metadata placement shape both performance and security; page-based designs derive size from address and keep metadata away from user data.
+- Arenas and especially thread caches prevent multithreaded programs from serialising on allocator locks, with batching to amortise synchronisation.
+- Large allocations go through mmap above a threshold, returning memory immediately but risking a performance cliff near that threshold.
+- Use-after-free and double free turn allocator internals into attack surface, so modern allocators encode free-list pointers, validate frees, and quarantine blocks.
+- Garbage-collected heaps automate reclamation and compaction, while manual allocators offer deterministic reuse at higher programmer risk.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert heap sizes between bytes, kilobytes, and megabytes'}, {name:'Binary Hex Text Converter',url:'https://meridianparagon.com/binary-hex-text-converter',note:'Inspect addresses and alignment in binary and hex'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print allocator statistics and profiling output'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare allocator configurations and code changes'}, {name:'Random Number Generator',url:'https://meridianparagon.com/random-number-generator',note:'Generate random allocation sizes for stress tests'}]} />

@@ -1,0 +1,120 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+The web was originally a document delivery system: click a link, wait for the network, read the page, repeat. Native applications, by contrast, install once, launch instantly, work on a plane, and can wake up to tell you something happened. Progressive Web Apps, or PWAs, are the web platform answer to that gap. A PWA is still a website, reachable by URL and built with HTML, CSS, and JavaScript, but it adds two ingredients that change its character: a web app manifest that describes how it should be installed, and a service worker, a script that sits between the page and the network and decides how requests are answered. Understanding those two pieces, and especially the service worker lifecycle, is the difference between an app that feels instant and resilient and one that serves stale pages forever.
+
+## What makes a web app installable
+
+Installability is not a single switch; browsers check a set of criteria before offering an install prompt. The site must be served over HTTPS, with localhost treated as trustworthy for development. It must link a manifest with at least a name or short name, icons in suitable sizes including larger maskable icons, a start URL, and a display mode such as standalone that hides browser chrome. It must also register a service worker with a fetch handler, which historically signalled that the app could work offline, though requirements have evolved across browsers and versions.
+
+The manifest is a small JSON file that declares identity and presentation: name, short name, description, theme and background colours, orientation, scope, and icons. When a user installs the app, the operating system uses these values to create a home screen or desktop entry that launches the start URL in its own window. None of this requires an app store, although PWAs can also be packaged for stores. The important mental shift is that installation is progressive enhancement: the same URL works in a browser tab for a first time visitor and as an installed app for a returning user.
+
+```json
+{
+  "name": "Field Notes",
+  "short_name": "Notes",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0f172a",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
+```
+
+## The service worker in one paragraph
+
+A service worker is a JavaScript worker that runs in its own thread, separate from any page. It has no DOM access, it is event driven, and the browser may start and stop it as needed, so it must not rely on global variables surviving between events. Once registered for a scope, usually the origin root or a path beneath it, it intercepts network requests from pages under that scope through fetch events. For each request it can respond from a cache, go to the network, combine both, or synthesise a response entirely. That interception point, plus persistent caches, is what enables offline behaviour, instant repeat loads, and background features.
+
+## Lifecycle: install, waiting, activate
+
+The lifecycle is where most confusion lives, so it is worth tracing carefully. A page registers the worker with navigator.serviceWorker.register, pointing at the worker script. The browser downloads the script and, if it differs byte for byte from the previous version, installs the new worker. During the install event, the worker typically precaches the app shell: the HTML, CSS, JavaScript, and fonts needed to boot offline. The install event offers waitUntil, which lets the worker signal that installation is not complete until those asynchronous caching operations finish. If precaching fails, installation fails, and the old worker keeps control, which is a useful safety property.
+
+After installation, a new worker does not immediately take over if an older worker still controls open pages. It enters the waiting state. This is deliberate: swapping the worker mid session could mean a page loaded with version one assets suddenly requests version two chunks, producing a broken mix. The waiting worker activates when all controlled pages are closed, or sooner if it calls skipWaiting, a decision the application should make consciously, often by prompting the user that an update is ready and reloading on their consent.
+
+During the activate event, the worker cleans up caches from previous versions and may call clients.claim to take control of pages that were loaded before it activated. From then on, fetch events from controlled pages route through the new worker. Updates are discovered when the browser checks the worker script, which it does on navigation and periodically, subject to HTTP caching rules for the script itself. Serving the worker script with a short or no cache lifetime is essential, or updates can be delayed by an intermediary cache.
+
+<Callout title="The one-sentence summary">
+A service worker is an event driven proxy script, scoped to part of an origin, that intercepts requests and answers them from caches or the network according to strategies you define, after passing through install, waiting, and activate states.
+</Callout>
+
+## Caching strategies
+
+The Cache Storage API gives workers named caches that map requests to responses. Unlike the HTTP cache, which the browser manages according to headers, Cache Storage is fully under your control: you decide what enters, what leaves, and when entries are refreshed. Most real applications combine a few standard strategies per resource type.
+
+| Strategy | How it works | Good for | Risk |
+| --- | --- | --- | --- |
+| Cache-first | Answer from cache, fall back to network | Versioned static assets, fonts, images | Stale content if URLs are not versioned |
+| Network-first | Try network, fall back to cache | HTML pages, API data that should be fresh | Slow on poor connections without a timeout |
+| Stale-while-revalidate | Answer from cache immediately, refresh in background | Avatars, feeds, moderately fresh data | One visit behind the latest version |
+| Network-only | Always go to network | Payments, non-idempotent actions | Fails offline |
+| Cache-only | Answer only from cache | Precached app shell during offline boot | Missing entries produce errors |
+
+A typical setup precaches the app shell at install time with cache-first semantics, because those files are fingerprinted by the build, so a new deploy means new URLs. Runtime caching then handles other resources: stale-while-revalidate for images, network-first with a timeout for API calls, and network-only for anything sensitive or mutating. Libraries such as Workbox implement these strategies with tested edge case handling, and using one is usually wiser than hand rolling fetch logic, though understanding the primitives matters when debugging.
+
+```javascript
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+  event.respondWith(
+    caches.match(request).then((cached) => {
+      const network = fetch(request).then((response) => {
+        const copy = response.clone();
+        caches.open('runtime-v1').then((cache) => cache.put(request, copy));
+        return response;
+      });
+      return cached || network;
+    })
+  );
+});
+```
+
+That snippet is a simplified stale-while-revalidate pattern. Note the response clone: a response body is a stream that can be consumed once, so one copy goes to the page and another into the cache. Note also that only GET requests are cached, and in production you would check that the response is successful and same origin or explicitly allowed before storing it, since opaque cross origin responses can bloat caches and hide errors.
+
+## Offline fallbacks and the app shell
+
+Offline support is a design question before it is a caching question. When navigation fails because the network is gone and the page is not cached, the worker can return a precached offline page explaining the situation and offering whatever still works. Single page applications often cache one HTML shell and let client side routing render every route, so any navigation can be answered with the shell, provided the data layer degrades gracefully. Content sites may instead cache recently read articles so they remain available on a train.
+
+Data offline is harder than asset offline. Reads can come from Cache Storage or IndexedDB, which suits structured records and larger volumes. Writes made offline need a queue: store the intended mutation, show the user a pending state, and replay it when connectivity returns. Conflict resolution, such as two devices editing the same record, belongs to the application and its API design, not to the service worker, which merely provides the transport hooks.
+
+## Background sync and push notifications
+
+Two APIs let a PWA act when no page is open. Background Sync lets a page register a sync event with a tag; when connectivity returns, the browser wakes the service worker with a sync event, and the worker replays queued requests. This is ideal for sending a message composed in a tunnel or uploading a form from a flaky connection. Support is not universal across browsers, so applications should treat it as an enhancement and also retry on page load and on the online event.
+
+Push notifications combine the Push API with the Notifications API. The page requests permission, subscribes through the worker registration using a VAPID public key, and sends the resulting subscription endpoint to the server. Later, the server sends an encrypted push message to the browser vendor push service, which wakes the worker with a push event; the worker shows a notification, and a notificationclick handler focuses or opens the relevant page. Permission must be requested thoughtfully, ideally after a user gesture that explains the value, because a denied permission is hard to reverse and browsers increasingly penalise prompts shown without context.
+
+## Update pitfalls
+
+The most common PWA complaint is users stuck on an old version. Causes are predictable. The worker script itself was cached aggressively, so the browser never saw the update. A new worker installed but waited indefinitely because a tab stayed open and the app never prompted. Precached assets were not versioned, so cache-first served yesterday files against today HTML. Or the activate handler failed to delete old caches, and mixed versions accumulated.
+
+<Callout title="Updates are a user experience feature" tone="orange">
+Design the update flow explicitly: detect a waiting worker, tell the user a new version is ready, and reload on their action. Silent forced reloads lose form state, while no prompt at all leaves people on stale code.
+</Callout>
+
+The controllerchange event on navigator.serviceWorker fires when a new worker takes control, which is the signal to reload if the user accepted the update. Guard against reload loops with a flag. Also remember that the first worker to register does not control the page that registered it until a reload or clients.claim, so first visit behaviour differs from repeat visits, and testing should cover both.
+
+## Storage quotas and eviction
+
+Cache Storage and IndexedDB share a per origin storage quota that varies by browser, device, and available disk. Browsers may evict storage under pressure, typically clearing an origin data as a whole rather than picking individual entries, and installed PWAs generally receive more generous and persistent treatment than ordinary sites. The Storage API can estimate usage and quota, and navigator.storage.persist can request persistence where supported. The practical rules are to cache deliberately rather than everything, to expire runtime caches by age or count, and to treat cached data as a performance and resilience layer, never as the only copy of something irreplaceable.
+
+## Security: HTTPS, scope, and trust
+
+Service workers are powerful, since they can intercept every request in their scope, so the platform fences them in. They require a secure context, meaning HTTPS or localhost. A worker can only control pages at or below its own path unless a Service-Worker-Allowed header widens the scope, and it cannot intercept requests to other origins, though it can cache cross origin responses fetched by its pages within the limits noted earlier. The worker script must be same origin; you cannot register a worker hosted on a CDN for your site.
+
+These constraints cut both ways. A compromised worker script is a persistent man in the middle for your own origin, so the script should be served with the same care as your main bundle, and content security policy should account for worker sources. Conversely, the HTTPS requirement means a network attacker cannot inject a worker into your site, which is precisely why the capability is safe to offer.
+
+PWAs reward teams that treat the network as unreliable and updates as a product surface. Get the lifecycle right, choose caching strategies per resource type, design offline and update states deliberately, and the result is a website that installs like an app, launches instantly, and keeps working when the connection does not.
+
+## Key takeaways
+
+- A PWA combines a web app manifest for installation with a service worker for network interception, while remaining a normal website at a URL.
+- Service workers pass through install, waiting, and activate states; waiting protects open pages from mixed versions, and skipWaiting should be a deliberate, user visible choice.
+- Cache-first suits versioned assets, network-first suits fresh pages and data, and stale-while-revalidate balances speed with freshness for the rest.
+- Offline support needs designed fallbacks, queued writes, and conflict handling, not just cached files.
+- Background sync replays deferred work when connectivity returns, and push notifications wake the worker through a vendor push service with user permission.
+- Stale versions usually trace back to cached worker scripts, unversioned precaches, or a missing update prompt.
+- Storage is quota limited and evictable, and workers require HTTPS and are confined to their scope for security.
+
+<ToolLinks tools={[{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Send test requests and inspect API responses while building offline logic'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Validate and pretty-print your web app manifest'}, {name:'HTTP Status Code Reference',url:'https://meridianparagon.com/http-status-code-reference',note:'Look up status codes your fetch handler may encounter'}, {name:'JavaScript Minifier',url:'https://meridianparagon.com/javascript-minifier',note:'Shrink worker and bundle scripts for faster precaching'}, {name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format minified code when debugging cached assets'}]} />

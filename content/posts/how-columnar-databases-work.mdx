@@ -1,0 +1,104 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Ask a traditional database how many orders were placed in each country last year, summing revenue across a billion rows, and you may wait a long time. The data is there, but the way it is laid out on disk fights the question: the database must read every column of every row, including names, addresses, and notes it does not need, just to reach the two columns it does. Columnar databases flip that layout. They store each column separately, so an analytical query reads only the columns it touches, in a form that compresses astonishingly well and processes at the speed of modern CPUs. This single design decision reshaped data warehousing, and systems built on it, from ClickHouse and DuckDB to BigQuery and Snowflake, now answer questions over trillions of rows interactively. Understanding why requires looking at storage layout, compression, and execution together.
+
+## Row storage versus column storage
+
+A conventional relational database stores a table row by row. All the fields of one record sit next to each other on a page, followed by all the fields of the next record. This is ideal when you want whole records: fetch order 12345, update a customer address, insert a new payment. One page read delivers the complete row, and a transaction can lock and modify it atomically.
+
+Column storage transposes that arrangement. All values of the first column are stored together, then all values of the second column, and so on. A row is no longer a contiguous object; it is reconstructed, when needed, by taking the value at the same position from each column. For a query that aggregates two columns out of fifty, the engine reads roughly two fiftieths of the table bytes, and it reads them sequentially, which storage hardware loves. For a query that fetches one complete row by primary key, by contrast, the engine must gather fragments from fifty places, which is exactly the access pattern column storage is bad at.
+
+```text
+Row layout:     [id, country, revenue, note] [id, country, revenue, note] ...
+Column layout:  [id, id, id, ...] [country, country, ...] [revenue, ...] ...
+```
+
+Neither layout is universally better. They optimise for opposite questions, and much of database engineering consists of recognising which question your workload actually asks.
+
+## OLTP versus OLAP workloads
+
+The two classic workload families map neatly onto the two layouts. Online transaction processing, OLTP, is the world of web applications and business systems: many small reads and writes, each touching a few rows, with strict consistency requirements and latency measured in milliseconds. Postgres, MySQL, and their peers are built for this, with row storage, B-tree indexes, and write-ahead logs.
+
+Online analytical processing, OLAP, is the world of reporting and analysis: fewer queries, each scanning enormous numbers of rows, computing aggregates, grouping, and joining, usually over data that changes slowly or in batches. Nobody updates one row of last year's sales fact table in place during a dashboard query. What matters is throughput: how many rows per second can be filtered, grouped, and summed. Columnar engines are built for this, and the separation between transactional and analytical systems, often with data replicated from one to the other, is a direct consequence of the layout trade-off.
+
+| Property | Row store (OLTP) | Column store (OLAP) |
+| --- | --- | --- |
+| Typical query | Fetch or update a few complete rows | Aggregate millions or billions of rows |
+| Columns read | All columns of touched rows | Only columns named in the query |
+| Writes | Fast single-row inserts and updates | Batch loads; single updates expensive |
+| Compression | Modest, mixed types per page | Excellent, homogeneous values together |
+| Example systems | Postgres, MySQL | ClickHouse, DuckDB, BigQuery, Snowflake |
+
+Hybrid systems blur the line, pairing a row store for transactions with a columnar replica for analytics, but the underlying physics does not change: layout determines which operations are cheap.
+
+## Why columns compress so well
+
+Compression is where column storage pulls decisively ahead, because values of one column, stored together, are far more alike than the mixed fields of a row. A country column contains a handful of distinct strings repeated millions of times. A timestamp column increases monotonically. A status column takes three values. Columnar engines exploit this with a toolbox of lightweight encodings, applied per column chunk and chosen based on the data.
+
+Dictionary encoding replaces each distinct value with a small integer code, storing the distinct values once in a dictionary. A country column with two hundred distinct values becomes a stream of one-byte codes, and filtering for one country becomes comparing integers, or even checking a single code, without touching strings at all. Run-length encoding, RLE, collapses consecutive repeats into a value and a count, which is devastatingly effective on sorted or clustered data: a million identical values become two numbers. Delta encoding stores differences between successive values instead of the values themselves, turning a sequence of timestamps or identifiers into small integers, often mostly zeros or ones. Bit-packing then stores those small integers in exactly as many bits as they need, rather than rounding up to whole bytes, and frame-of-reference schemes store a base value plus small offsets.
+
+On top of these encodings, general-purpose compressors such as LZ4 or Zstandard squeeze out remaining redundancy. The combined effect is that analytical datasets routinely shrink by an order of magnitude compared with row storage, sometimes more for repetitive data. Smaller data means less disk and network I/O, more of the working set fits in memory, and scans that were once bound by storage become bound by CPU, which is where the next idea takes over.
+
+<Callout title="The one-sentence summary">
+Columnar databases store each column separately, so analytical queries read only the columns they need, in a heavily compressed form that modern CPUs can process in bulk.
+</Callout>
+
+## Vectorized execution: processing in batches
+
+Reading less data only helps if the CPU can keep up. Traditional row-at-a-time execution interprets each row through a tree of operators, paying function-call and branching overhead per row, and constantly mispredicting branches on data-dependent conditions. At a billion rows, that overhead dominates.
+
+Vectorized execution, popularised by research systems such as MonetDB/X100 and now standard in analytical engines, processes data in batches, often called vectors, of a thousand or more values at a time. A filter over an integer column becomes a tight loop over an array, which compilers can turn into SIMD instructions that compare several values per CPU instruction. Branch mispredictions fall because the loop body is simple and predictable, and data stays in cache because each operator works through a batch before passing it on. Predicates produce selection vectors, lists of positions that passed, so later operators touch only surviving rows.
+
+Compression and vectorization reinforce each other. Many encodings allow computation directly on compressed data: a filter on a dictionary-encoded column compares codes, an aggregate over run-length-encoded data multiplies values by counts, and a sum over delta-encoded data can be computed without fully expanding it. The engine decompresses as late as possible, and sometimes never, which is why columnar scans can run at billions of rows per second per core on suitable data.
+
+## Late materialization and zone maps
+
+Two further techniques decide how much data is touched at all. Late materialization means delaying the reconstruction of full rows until the very end. A query filtering on one column and aggregating another should not assemble complete records for rows that will be discarded. Instead the engine carries row positions through the pipeline, applying filters and joins to narrow columns and position lists, and only fetches the remaining column values for rows that survive to the output. Combined with selection vectors, this keeps intermediate data narrow and avoids reading wide string columns for rows nobody will see.
+
+Zone maps, also called min-max indexes or data skipping, attack the problem from the storage side. For each chunk of a column, typically a row group or block spanning many thousands of rows, the engine records summary statistics: minimum, maximum, sometimes a count of nulls or a small Bloom filter. A query with a predicate such as a date range or a region equality can consult these summaries first and skip entire chunks whose range cannot contain matching rows. If data is sorted or clustered by the filtered column, most chunks are eliminated without being read, and a query over a huge table touches only a sliver of it. This is why physical ordering, sorting by date or tenant, is such an important design decision in columnar systems: it determines how effective skipping can be.
+
+<Callout title="Sorting is a feature, not housekeeping" tone="orange">
+In a columnar system, the order rows are stored in decides both compression quality and how much data zone maps can skip. A well-chosen sort key can matter more than any single query tuning trick.
+</Callout>
+
+## File formats: Parquet and ORC
+
+Columnar layout is not only a database internal; it is also a file format. Apache Parquet and Apache ORC are the dominant open formats, and understanding one explains most of the ideas above in concrete form. A Parquet file divides rows into row groups, and within each row group stores each column as a separate column chunk, further split into pages. Each page is encoded and compressed independently, using dictionary, delta, or bit-packed encodings as appropriate. Metadata at the end of the file records, for every column chunk, its location, encoding, and min-max statistics, so a reader can plan which row groups and columns to fetch before reading any data.
+
+This structure is what makes modern data lakes practical. Files sit in object storage, and engines such as DuckDB, Spark, and Trino read them directly, fetching only the needed column chunks over the network and skipping row groups by predicate. Schema evolution, nested types, and predicate pushdown are handled through the metadata. ORC follows the same broad design with its own encoding choices and indexing. In both cases, the format encodes the columnar philosophy into bytes: separate columns, lightweight encodings, statistics for skipping, and metadata that lets readers be lazy.
+
+```text
+Parquet file
+  Row group 1
+    Column chunk: country   (dictionary encoded, min/max in footer)
+    Column chunk: revenue   (delta + bit-packed, compressed)
+    Column chunk: order_ts  (delta encoded, compressed)
+  Row group 2
+    ...
+  Footer: schema, offsets, statistics for every column chunk
+```
+
+## Systems in practice
+
+ClickHouse is a columnar database built for real-time analytics, ingesting large volumes of events and answering aggregation queries with low latency, using sorted MergeTree tables, sparse indexes based on block summaries, and aggressive vectorized execution. DuckDB brings the same ideas into an embedded, in-process engine: it runs inside your application or notebook, reads Parquet and CSV files directly, and makes analytical queries over local data feel instantaneous, which has made it a favourite for data science workflows. BigQuery and Snowflake take the model to cloud scale, separating storage from compute, storing data columnarly across distributed object storage, and parallelising scans over many workers so that queries over enormous tables finish in seconds. Despite their differences in deployment, all of them rest on the same foundations described here.
+
+Writes deserve an honest mention. Columnar engines prefer batch ingestion: new data arrives as new sorted parts or files, merged in the background, rather than being updated in place. Deletes and updates go through merges, tombstones, or file rewrites, a deliberate trade of slower mutation for vastly faster scans.
+
+## When row stores still win
+
+Columnar storage is not a universal upgrade. Point lookups by primary key, fetching a complete record to render a page, high-frequency single-row updates, and strict transactional workloads all favour row stores, and forcing them onto a columnar engine produces disappointing results. Tables that are always read in full, with every column needed every time, gain little from column separation. Small datasets may not repay the complexity at all; a well-indexed row store answers most application queries perfectly well.
+
+The mature architecture uses each where it belongs: a transactional row store as the system of record, and a columnar system, fed by replication or batch pipelines, for analytics. Recognising which side of that line a workload sits on is the real skill, and it starts with asking whether your queries want whole rows or whole columns.
+
+## Key takeaways
+
+- Row storage keeps complete records together and suits transactions; column storage keeps each column together and suits analytical scans over many rows.
+- OLTP workloads fetch and update a few rows at a time, while OLAP workloads aggregate enormous numbers of rows, and the two map onto row and column layouts respectively.
+- Homogeneous columns compress extremely well with dictionary encoding, run-length encoding, delta encoding, and bit-packing, often shrinking data by an order of magnitude.
+- Vectorized execution processes batches of values with tight, SIMD-friendly loops, and can often compute directly on encoded data without decompressing it.
+- Late materialization delays row reconstruction until rows survive filtering, and zone maps skip whole chunks whose min-max range cannot match a predicate.
+- Parquet and ORC encode the columnar design into open file formats with row groups, column chunks, encodings, and footer statistics.
+- ClickHouse, DuckDB, BigQuery, and Snowflake apply the same principles at different scales, while row stores remain the right choice for point lookups and transactional writes.
+
+<ToolLinks tools={[{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert tabular CSV data into structured JSON'}, {name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format and tidy analytical SQL queries'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert dataset sizes between bytes and gigabytes'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print and validate JSON records and schemas'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate realistic rows to test analytical queries'}]} />

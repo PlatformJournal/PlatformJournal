@@ -1,0 +1,100 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Two strangers want to whisper across a crowded room. Everything they say can be heard by everyone, yet somehow they must end up sharing a secret that nobody else in the room knows, without ever having met, without a trusted courier, and without sending the secret itself. In 1976 Whitfield Diffie and Martin Hellman showed that this apparently impossible task is possible, using mathematics that is easy in one direction and, as far as anyone knows, brutally hard to reverse. Their key exchange is now so deeply embedded in the internet that you use it constantly: every modern TLS connection to a website, and every Signal message, begins with some descendant of their idea. Understanding it means understanding why a shared secret can be created in public, why that alone is not enough to be safe, and why the elliptic-curve version, X25519, won.
+
+## The key distribution problem
+
+Symmetric encryption, where both parties use the same key to encrypt and decrypt, is fast and well understood. AES, ChaCha20, and their relatives can encrypt gigabytes per second. The hard part was never the cipher. The hard part is getting the same key into two places without an eavesdropper copying it on the way.
+
+Before public-key cryptography, the standard answers were physical. Governments and banks shipped keys by courier, loaded them into hardware by hand, or arranged hierarchies of key-encrypting keys in advance. That works when the parties know each other beforehand and the number of parties is small. It collapses completely for the open internet, where your browser may talk to a server it has never seen, operated by people you will never meet, and still needs a fresh secret within milliseconds.
+
+Diffie and Hellman reframed the problem. Instead of transporting a secret, the two parties would each contribute something private, exchange only public values derived from those private contributions, and then combine the received public value with their own private value to arrive at the same secret. An eavesdropper sees the public values but cannot perform the final combination, because doing so requires a private value. The secret is never transmitted at all; it is computed independently at both ends.
+
+<Callout title="The one-sentence summary">
+Diffie-Hellman lets two parties create a shared secret over a fully public channel by exchanging public values derived from private ones, relying on the fact that reversing that derivation is computationally infeasible.
+</Callout>
+
+This was the founding insight of public-key cryptography. The exchange itself does not encrypt messages and does not prove who anyone is; it manufactures a shared secret from public conversation.
+
+## Modular arithmetic and a worked example
+
+The original construction uses arithmetic modulo a prime number. Pick a large prime p and a generator g, a number whose powers cycle through many values modulo p. These parameters are public; everyone, including the attacker, knows them. Alice chooses a secret exponent a and computes A = g^a mod p. Bob chooses a secret exponent b and computes B = g^b mod p. They exchange A and B openly. Alice then computes B^a mod p, and Bob computes A^b mod p. Both equal g^(ab) mod p, because exponentiation commutes in this way: raising g^b to the power a gives g^(ba), and raising g^a to the power b gives g^(ab). That shared value, after being passed through a key derivation function, becomes the session key.
+
+A tiny example makes the mechanics concrete. Take p = 23 and g = 5. Suppose Alice picks a = 6, so A = 5^6 mod 23. Since 5^2 = 25, which is 2 mod 23, we can compute 5^6 = (5^2)^3 = 2^3 = 8 mod 23, so Alice sends 8. Bob picks b = 15, so B = 5^15 mod 23, which works out to 19, and Bob sends 19. Alice computes 19^6 mod 23 and gets 2. Bob computes 8^15 mod 23 and also gets 2. The shared secret is 2, even though neither 6 nor 15 was ever sent.
+
+```text
+Public parameters:  p = 23, g = 5
+Alice secret a = 6    ->  A = 5^6  mod 23 = 8    (sent openly)
+Bob   secret b = 15   ->  B = 5^15 mod 23 = 19   (sent openly)
+Alice computes B^a = 19^6  mod 23 = 2
+Bob   computes A^b = 8^15  mod 23 = 2
+Shared secret: 2
+```
+
+With numbers this small an attacker simply tries every exponent. Security comes from scale: real deployments use primes with thousands of bits, or elliptic curves where the analogous problem is far harder per bit.
+
+## Why reversing it is hard: the discrete logarithm
+
+The attacker knows p, g, A, and B, and wants g^(ab) mod p. The obvious route is to recover a from A = g^a mod p, which is the discrete logarithm problem: given the result of exponentiation in a finite group, find the exponent. For carefully chosen groups, no efficient general algorithm is known. The best classical attacks on finite-field Diffie-Hellman, variants of the number field sieve, are subexponential, which is why finite-field parameters must be large: a 2048-bit prime is a common minimum today, and larger sizes are used when a longer security margin is wanted.
+
+It is worth being precise about what is assumed. The security of Diffie-Hellman rests on the computational Diffie-Hellman assumption, that computing g^(ab) from g^a and g^b is hard, which is at least as plausible as discrete logarithms being hard, since solving the logarithm would certainly break it. In some groups a related decisional assumption also matters, because protocols often need the shared secret to look random, not merely to be uncomputable. This is one reason the raw shared value is never used directly as an encryption key. It is fed, together with a transcript of the handshake, into a key derivation function such as HKDF, which produces uniformly random-looking keys and binds them to the specific conversation.
+
+Parameter choice matters as much as size. Poorly chosen groups with small subgroups let an attacker confine the shared secret to a tiny, brute-forceable set, so modern protocols negotiate only from a short list of named, scrutinised groups rather than accepting arbitrary parameters.
+
+## Ephemeral keys and forward secrecy
+
+Nothing in the mathematics says the secret exponents must be fresh each time. Early deployments often used a server's long-term Diffie-Hellman key, so every client computed a secret with the same public value. That is efficient, but it creates a catastrophic single point of failure: if the server's private exponent is ever stolen, every recorded conversation that used it can be decrypted retroactively. An attacker can record encrypted traffic today and wait, patiently, for a key leak, a subpoena, or a careless backup tomorrow.
+
+Ephemeral Diffie-Hellman fixes this by generating a brand-new key pair for every session, or even every message, and discarding the private exponent as soon as the session key is derived. Compromising the server later reveals nothing about past sessions, because the exponents that protected them no longer exist anywhere. This property is called forward secrecy, and it is now considered a baseline requirement rather than a luxury. TLS 1.3 mandates ephemeral key exchange for exactly this reason; the older RSA key transport mode, where the client encrypted a secret under the server's long-term key, was removed from the protocol entirely.
+
+<Callout title="Forward secrecy changes the threat model" tone="orange">
+With ephemeral keys, stealing a server's long-term private key does not unlock yesterday's recorded traffic. The attacker must be present and active during the conversation itself, which is a far harder and riskier position.
+</Callout>
+
+Forward secrecy costs extra computation, but the industry consensus, reflected in TLS 1.3, is that it is worth paying. Long-term keys are then used to authenticate the exchange by signing it, rather than to protect secrecy directly.
+
+## The man in the middle, and why authentication is separate
+
+Diffie-Hellman alone does not tell you who you are talking to. Suppose Mallory sits between Alice and Bob and can intercept and replace messages. Alice sends A, but Mallory substitutes her own public value, so Bob computes a secret shared with Mallory, believing it is shared with Alice. Likewise, Alice computes a secret shared with Mallory, believing it is shared with Bob. Mallory now decrypts everything from one side, reads or modifies it, re-encrypts it under the other secret, and forwards it. Both parties see a working encrypted channel. Neither notices anything wrong. This is the man-in-the-middle attack, and no amount of larger parameters prevents it, because the mathematics is working perfectly; it is simply being performed with the wrong person.
+
+The remedy is authentication, layered on top. In TLS, the server holds a certificate, issued by a certificate authority the client trusts, binding its identity to a long-term public key. During the handshake the server signs the ephemeral exchange with the corresponding private key, proving that the ephemeral public value really came from the named server. The client verifies the certificate chain and the signature before trusting the derived keys. Diffie-Hellman provides secrecy; certificates and signatures provide identity. Confusing the two is a classic design error.
+
+Messaging systems solve it differently: Signal uses long-term identity keys and safety numbers that users can verify out of band. The pattern is universal: key exchange must be bound to some notion of identity.
+
+## Elliptic curves: ECDH and X25519
+
+Finite-field Diffie-Hellman works, but it is heavy. Thousands of bits of prime mean large messages and expensive exponentiation, and the subexponential attacks mean security grows slowly with size. Elliptic-curve Diffie-Hellman, or ECDH, performs the same trick in a different group: points on an elliptic curve, where the group operation is point addition and the hard problem is recovering a scalar from a multiple of a base point. The best known classical attacks there are essentially generic square-root attacks, so a 256-bit curve offers security roughly comparable to a far larger finite-field group, with much smaller keys and faster operations.
+
+Among curves, X25519 has become the default workhorse. Designed by Daniel J. Bernstein and standardised in RFC 7748, it operates on Curve25519 and was engineered to avoid the implementation pitfalls that plagued earlier curves: it is fast, has a simple Montgomery ladder structure that lends itself to constant-time implementation, and accepts any 32-byte string as a public key without the validation headaches that caused real-world bugs elsewhere. TLS 1.3, Signal, SSH, WireGuard, and countless other systems negotiate X25519 as their first choice. Its sibling X448 offers a larger margin at higher cost for those who want it.
+
+| Construction | Typical size | Hard problem | Notes |
+| --- | --- | --- | --- |
+| Finite-field DH | 2048-bit prime or more | Discrete log, subexponential attacks | Standardised groups only; bulky |
+| ECDH on NIST P-256 | 256-bit curve | Elliptic-curve discrete log | Widely deployed, compliance friendly |
+| X25519 | 32-byte keys | Elliptic-curve discrete log | Fast, misuse-resistant, modern default |
+| X448 | 56-byte keys | Elliptic-curve discrete log | Larger security margin, slower |
+
+Implementation still matters: private values need a good random source, operations must run in constant time, and degenerate results such as all-zero output must be rejected.
+
+## Where it runs today
+
+In TLS 1.3, the client sends one or more ephemeral public key shares in its first message, guessing which group the server will accept, and the server replies with its own share. Both sides derive handshake and then application keys through HKDF, and the server authenticates by signing the transcript. The result is a connection with forward secrecy by default, established in a single round trip. Browsers and servers overwhelmingly negotiate X25519, with P-256 as a common alternative.
+
+Signal pushes ephemerality further: its double ratchet combines a Diffie-Hellman ratchet, generating new key pairs as messages flow, with a symmetric-key ratchet advancing keys per message, giving forward secrecy and post-compromise healing. SSH and WireGuard likewise build on ephemeral X25519.
+
+## The post-quantum caveat
+
+A large quantum computer running Shor's algorithm would solve discrete logarithms and break Diffie-Hellman outright. No such machine exists today, but harvest-now-decrypt-later recording means the transition has begun: the post-quantum mechanism ML-KEM is being deployed in hybrid mode with X25519, so a connection stays secure as long as either component holds.
+
+## Key takeaways
+
+- Diffie-Hellman creates a shared secret over a public channel by exchanging public values derived from private exponents, so the secret itself is never transmitted.
+- In the original form, Alice and Bob compute g^(ab) mod p from each other's public values; a small example with p = 23 shows the mechanics, and scale provides the security.
+- Security rests on the discrete logarithm problem and the computational Diffie-Hellman assumption, with the raw result always passed through a key derivation function such as HKDF.
+- Ephemeral key pairs, discarded after use, provide forward secrecy, so later compromise of a long-term key does not expose recorded past sessions.
+- Unauthenticated key exchange is vulnerable to a man in the middle; certificates and signatures in TLS, or identity keys in Signal, supply the missing authentication.
+- ECDH, and especially X25519 with its 32-byte keys, delivers the same idea far more efficiently than finite-field groups and is the modern default.
+- TLS 1.3, Signal's double ratchet, SSH, and WireGuard all build on ephemeral Diffie-Hellman, increasingly in hybrid combination with ML-KEM against future quantum attacks.
+
+<ToolLinks tools={[{name:'SHA Hash Generator',url:'https://meridianparagon.com/sha-hash-generator',note:'Compute SHA digests used in key derivation and fingerprints'}, {name:'Password Generator',url:'https://meridianparagon.com/password-generator',note:'Generate strong random secrets and passphrases'}, {name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode public keys and handshake values for transport'}, {name:'HMAC Generator',url:'https://meridianparagon.com/hmac-generator',note:'See how keyed hashes authenticate messages'}, {name:'JWT Decoder',url:'https://meridianparagon.com/jwt-decoder',note:'Inspect signed tokens and their claims in the browser'}]} />

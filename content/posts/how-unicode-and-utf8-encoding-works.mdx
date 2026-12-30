@@ -1,0 +1,120 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Text looks simple until software has to store it. A name with an accent, a message with emoji, a document mixing Arabic and English: all of these must become bytes, travel through systems that may assume different conventions, and come back as exactly the same text. For decades that journey was a minefield of incompatible encodings, where the same byte meant one character in one country and something else in another. Unicode ended that era by giving every character a universal number, and UTF-8 became the encoding that carries those numbers across the modern web. Understanding the difference between characters, code points, and bytes is one of the highest-value pieces of knowledge a programmer can have, because getting it wrong produces bugs that are visible, embarrassing, and sometimes security-critical.
+
+## Characters, code points, and grapheme clusters
+
+Unicode assigns each abstract character a code point, a number written in hexadecimal with a U+ prefix. The letter A is U+0041. The euro sign is U+20AC. A grinning face emoji is U+1F600. The code point is an identity, not a picture: fonts decide how it looks, and the same code point can render differently in different fonts or contexts, most visibly in scripts where letters join or change shape depending on position.
+
+What users perceive as one character is often several code points. The accented letter é can be a single code point, U+00E9, or the letter e followed by a combining acute accent, U+0301, which attaches to the preceding base character. Flags are pairs of regional indicator symbols. Family emoji are sequences of person emoji joined by zero-width joiners. Skin-tone modifiers follow a base emoji and change its appearance. The user-perceived unit is called a grapheme cluster, and it is what cursor movement, backspace, and text selection should operate on. Software that slices text by code units or code points will eventually cut a cluster in half and produce broken output.
+
+<Callout title="The one-sentence summary">
+Unicode defines characters as numbered code points, UTF-8 encodes those numbers into one to four bytes, and grapheme clusters are the units users actually perceive, which may contain several code points.
+</Callout>
+
+This three-layer distinction, bytes below, code points in the middle, grapheme clusters on top, explains most text bugs. Length limits, truncation, reversal, and indexing all behave differently depending on which layer you measure, and the correct layer depends on the question being asked.
+
+## The Unicode codespace and its planes
+
+The Unicode codespace runs from U+0000 to U+10FFFF, a little over 1.1 million possible code points, of which only a fraction are assigned to characters so far. The space is divided into seventeen planes of 65,536 code points each. Plane zero, the Basic Multilingual Plane or BMP, contains most of the characters used by modern languages: Latin, Cyrillic, Arabic, Hebrew, Chinese, Japanese, Korean, and many more. Higher planes hold historic scripts, musical notation, mathematical alphanumeric symbols, and most emoji, which live in the supplementary planes above U+FFFF.
+
+## UTF-8: variable-length encoding done right
+
+UTF-8 encodes each code point in one to four bytes, using a pattern of leading bits to signal how long the sequence is. ASCII characters, code points below U+0080, encode as a single byte identical to ASCII itself. That backwards compatibility is a large part of why UTF-8 won: existing ASCII text is already valid UTF-8, and systems that mostly handle English pay no size penalty.
+
+| Code point range | Bytes | Byte pattern | Example |
+| --- | --- | --- | --- |
+| U+0000 to U+007F | 1 | 0xxxxxxx | A is 41 |
+| U+0080 to U+07FF | 2 | 110xxxxx 10xxxxxx | é (U+00E9) is C3 A9 |
+| U+0800 to U+FFFF | 3 | 1110xxxx 10xxxxxx 10xxxxxx | € (U+20AC) is E2 82 AC |
+| U+10000 to U+10FFFF | 4 | 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx | 😀 (U+1F600) is F0 9F 98 80 |
+
+The x bits carry the code point value, split across the bytes. Continuation bytes always begin with the bits 10, which gives UTF-8 a valuable property called self-synchronisation: given any byte in a stream, you can tell whether it starts a character or continues one, and you can find the next character boundary by scanning forward at most a few bytes. A decoder that loses its place in corrupted data can resynchronise quickly instead of producing garbage forever.
+
+Work through the euro sign as an example. Its code point U+20AC in binary is 0010 0000 1010 1100, sixteen bits, so it needs the three-byte form, which carries four bits in the first byte and six in each continuation byte. Splitting the value as 0010, 000010, and 101100, and adding the prefixes 1110, 10, and 10, gives 11100010, 10000010, and 10101100, which in hexadecimal is E2 82 AC. Every UTF-8 decoder performs exactly this packing and unpacking, and the rules leave no freedom: each code point has precisely one correct UTF-8 encoding, provided decoders reject the illegal alternatives discussed later.
+
+```python
+for ch in ["A", "é", "€", "😀"]:
+    print(ch, hex(ord(ch)), ch.encode("utf-8").hex(" "))
+# A 0x41 41
+# é 0xe9 c3 a9
+# € 0x20ac e2 82 ac
+# 😀 0x1f600 f0 9f 98 80
+```
+
+## UTF-16 and UTF-32 in contrast
+
+UTF-32 is the simplest encoding: every code point is one thirty-two-bit unit. Indexing is trivial, but memory use is four times that of ASCII text, and even UTF-32 does not make grapheme clusters single units, so its simplicity buys less than it appears to. It is mainly useful as an internal processing format in some text libraries.
+
+UTF-16 encodes BMP characters as one sixteen-bit unit and supplementary characters as a surrogate pair, two units whose values fall in the reserved surrogate ranges. It was designed when the BMP seemed sufficient, and it remains the internal string representation of Java, JavaScript, Windows APIs, and several other platforms. Its hazards are well known: length in UTF-16 units is not length in characters, slicing can split a surrogate pair, and byte order matters, which is why UTF-16 data often carries a byte order mark. When a JavaScript string reports a length of two for a single emoji, that is UTF-16 units being counted. Modern language designs increasingly choose UTF-8 internally, as Rust and Go do, or offer code point and grapheme aware iteration over UTF-16 storage.
+
+| Encoding | Unit size | ASCII cost | Indexing by character | Typical role |
+| --- | --- | --- | --- | --- |
+| UTF-8 | 8 bits | 1 byte | Variable, scan required | Web, files, network protocols |
+| UTF-16 | 16 bits | 2 bytes | Surrogate pairs complicate it | Java, JavaScript, Windows internals |
+| UTF-32 | 32 bits | 4 bytes | Direct by code point | Some internal processing |
+
+The practical rule is to use UTF-8 at every boundary: files, databases, HTTP bodies, JSON, and logs. Convert at the edges of systems that demand something else, and never let an unspecified default encoding decide for you, because defaults differ between machines and have caused decades of mojibake, the garbled text produced when bytes are decoded with the wrong encoding.
+
+## Normalization: when equal text is not identical
+
+Because é can be written two ways, byte-for-byte comparison can declare two visually identical strings different. Unicode normalization solves this by converting text to a standard form. NFC composes characters into single code points where possible, so e plus combining accent becomes é. NFD decomposes them, splitting é into base plus combining marks. There are also compatibility forms, NFKC and NFKD, which additionally fold distinctions such as ligatures, full-width letters, and superscripts into their ordinary equivalents, which is useful for search but destructive if applied to text you must preserve.
+
+```python
+import unicodedata
+a = "café"          # é as one code point
+b = "café"         # e + combining accent
+print(a == b)                                  # False
+print(unicodedata.normalize("NFC", a) ==
+      unicodedata.normalize("NFC", b))         # True
+```
+
+## Emoji, ZWJ sequences, and modifiers
+
+Emoji stress every layer of the system. A single emoji may be one code point in a supplementary plane, or a base character plus a variation selector requesting emoji presentation, or a base plus a skin-tone modifier, or a long zero-width joiner sequence. The ZWJ, U+200D, glues emoji together into a single glyph where the platform supports it: person plus ZWJ plus object becomes a profession, and sequences of people joined by ZWJs become families. Where support is missing, the sequence falls back to showing its components separately, which is graceful degradation by design.
+
+<Callout title="Count what the user sees" tone="orange">
+Bytes, UTF-16 units, code points, and grapheme clusters give four different answers to how long is this string. User-facing limits and truncation should count grapheme clusters; storage limits must count bytes; confusing the two is a classic source of corrupted text.
+</Callout>
+
+## Sorting and collation
+
+Sorting strings by code point produces an order that is deterministic but wrong for humans. In code point order, all uppercase Latin letters precede lowercase ones, accented letters are scattered far from their base letters, and the ordering ignores language entirely. Human ordering, called collation, is defined by the Unicode Collation Algorithm and tailored per locale: in Swedish, å, ä, and ö sort after z, while in German dictionaries ä may sort as if it were ae, and phone books use yet another convention. Case and accents are typically secondary differences, considered only when base letters tie.
+
+## Security pitfalls
+
+Text encoding has a sharp security edge. Homograph attacks exploit characters that look alike but differ in code point: a Cyrillic а is visually identical to Latin a in many fonts, so a domain name or username can impersonate another while being a different string. Internationalised domain names use Punycode encoding and registry rules to limit the worst abuses, and browsers display suspicious mixed-script names in encoded form. Applications should consider confusable detection for identifiers, and should never assume that visual similarity implies equality, or the reverse.
+
+Overlong UTF-8 encodings are the classic decoder bug. The rules require the shortest form, but a lax decoder might accept a two-byte encoding of a slash, or of a null character, and pass it to a later component that treats it as the real thing. Path traversal and filter bypasses have been built on exactly this mismatch, where a security check sees harmless bytes and a downstream parser sees a separator. The defence is strict decoding: reject overlong forms, reject surrogate code points in UTF-8, reject values above U+10FFFF, and validate once at the boundary rather than repeatedly with different libraries.
+
+## Length counting bugs in the wild
+
+The recurring bug pattern is measuring text in the wrong unit. A database column limited to a number of characters receives bytes and truncates mid-sequence, producing invalid UTF-8. A user interface promises a character limit but counts UTF-16 units, so one emoji costs two and a family emoji costs far more, confusing users. A protocol field sized for bytes receives a character count and overflows. Reversing a string by code units scrambles combining marks and flags. Truncating by bytes for a preview can split a character and render replacement symbols.
+
+```text
+The string:  café 😀   (with é as one code point)
+Bytes in UTF-8:        10
+Code points:            6
+Grapheme clusters:      6
+UTF-16 code units:      7
+```
+
+Robust code names its units. Functions should say whether they take bytes, code points, or graphemes, limits should state their unit, and tests should include text where the four counts all differ. When a limit protects storage or a protocol, count bytes and reject or truncate at a character boundary. When a limit is a product rule shown to users, count grapheme clusters. When comparing or hashing, normalize first. These habits eliminate most of the category.
+
+## Working rules that prevent most problems
+
+Use UTF-8 everywhere at boundaries and say so explicitly in content types, file formats, and database schemas. Decode strictly and fail loudly on invalid input rather than silently replacing it, except in clearly presentational contexts. Normalize to NFC on the way in. Iterate by grapheme cluster for anything user-facing, using a maintained library such as one implementing the Unicode text segmentation rules, rather than hand-rolling rules that will miss next year's emoji. Use locale-aware collation for display ordering and case folding. Treat identifiers as a security surface, checking for confusables and invisible characters where impersonation matters.
+
+## Key takeaways
+
+- Unicode assigns code points to abstract characters; grapheme clusters are the user-perceived units and may contain several code points.
+- UTF-8 encodes code points in one to four bytes, is ASCII compatible, self-synchronising, and preserves code point order in byte order.
+- UTF-16 uses surrogate pairs for supplementary characters and UTF-32 uses four bytes per code point; UTF-8 is the right default at system boundaries.
+- Normalization, usually NFC, makes canonically equivalent text compare and hash identically.
+- Emoji combine modifiers, variation selectors, and zero-width joiner sequences, so byte and code point counts diverge sharply from visible length.
+- Collation is locale-specific and must use proper libraries; code point order is not dictionary order.
+- Homographs, overlong encodings, bidirectional controls, and invisible characters make strict decoding and identifier checks security requirements.
+- Name your units: count bytes for storage, grapheme clusters for users, and normalize before comparing.
+
+<ToolLinks tools={[{name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode text and inspect the resulting byte representation'}, {name:'Binary Hex Text Converter',url:'https://meridianparagon.com/binary-hex-text-converter',note:'Convert between text, binary, and hexadecimal forms'}, {name:'Word Counter',url:'https://meridianparagon.com/word-counter',note:'Count words and characters in a piece of text'}, {name:'URL Encoder',url:'https://meridianparagon.com/url-encoder',note:'Percent-encode text safely for use in URLs'}, {name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'Compare two texts and spot subtle differences'}]} />
