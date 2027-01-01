@@ -1,0 +1,111 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A single uncompressed photograph from a modern phone sensor can occupy tens of megabytes: twelve million pixels, three bytes each, before any metadata. Yet the file that lands in your gallery is usually two or three megabytes, and the version a website serves you may be a few hundred kilobytes, still looking, to casual inspection, like the same picture. That reduction is image compression, and it is one of the most successful pieces of applied mathematics in everyday computing.
+
+## Lossless versus lossy: the first fork
+
+Compression comes in two families. Lossless compression guarantees that decompression reproduces the original pixels exactly, bit for bit. It works by finding redundancy, repeated patterns, predictable values, skewed symbol frequencies, and encoding them more compactly, much as a zip archive does. Lossy compression deliberately discards information judged unlikely to be noticed, in exchange for far smaller files. The decoded image is an approximation, and re-encoding it again discards more, a generational loss that compounds with every save.
+
+Neither family is better in the abstract; they suit different material. Photographs contain sensor noise and gradual tonal variation that lossless methods can barely shrink, while the human eye is remarkably tolerant of small errors in busy photographic detail, so lossy wins overwhelmingly. Screenshots, diagrams, logos, and text contain sharp edges and flat colour, exactly the features lossy methods smear and lossless methods encode beautifully. Much practical image optimisation is simply matching the family to the content, then tuning how aggressive to be.
+
+<Callout title="The one-sentence summary">
+PNG compresses losslessly with prediction filters and DEFLATE, JPEG compresses photographs lossily by discarding fine detail in frequency space through the DCT and quantization, and WebP and AVIF apply newer prediction and transform techniques to beat JPEG at the same visual quality.
+</Callout>
+
+## How JPEG works, step by step
+
+JPEG, standardised in 1992, remains the most widely supported photographic format ever made, and its pipeline is a model of exploiting perception. It begins by converting the image from RGB into YCbCr, separating brightness, the Y channel, from two colour-difference channels, Cb and Cr. This separation matters because human vision is far more sensitive to brightness detail than to colour detail. We read text by luminance contrast and notice a blurred edge immediately, while colour can be smeared considerably before most people object.
+
+That asymmetry is exploited by chroma subsampling. In the common 4:2:0 scheme, colour information is stored at half resolution in both dimensions, so one Cb and one Cr sample serve a two-by-two block of brightness samples. The eye barely notices, yet the data shrinks substantially before any other step runs. Subsampling is also why saturated red text on a dark background looks blurry in JPEG: the sharp colour edge is precisely what subsampling cannot represent.
+
+Next, each channel is divided into blocks of eight by eight pixels, and each block passes through the discrete cosine transform, the DCT. The DCT re-expresses the sixty-four pixel values as sixty-four frequency coefficients: one representing the block's average value, and the rest representing patterns of increasing spatial frequency, from gentle gradients to rapid checkerboard alternation. Natural images concentrate most of their energy in low frequencies, smooth variation, so most high-frequency coefficients in a typical block are small.
+
+## Quantization: where JPEG throws information away
+
+Quantization is the lossy heart of JPEG. Each DCT coefficient is divided by a step size taken from a quantization table and rounded to the nearest integer. Small coefficients, mostly high-frequency detail, round to zero and vanish. Larger step sizes mean more aggressive discarding, smaller files, and more visible damage. The quality setting in every JPEG encoder, the familiar scale from one to one hundred, is essentially a control over these tables, scaling the step sizes down for high quality or up for small files.
+
+After quantization, the coefficients are read in a zigzag order that visits low frequencies before high ones, grouping the many zeros at the end, and then entropy coded with Huffman coding, assigning short codes to common values and long codes to rare ones. This final stage is lossless; all the damage, and all the dramatic size reduction, happened at quantization and subsampling. Decoding reverses the process, but the zeros stay zero: the discarded detail is gone permanently.
+
+```text
+One 8x8 block, conceptually:
+Pixels -> DCT -> coefficients, mostly small at high frequency
+       -> divide by quantization table and round -> many zeros
+       -> zigzag scan -> long run of zeros at the end
+       -> Huffman coding -> compact bytes
+Quality 90: small step sizes, few zeros, large file, faithful image
+Quality 60: large step sizes, many zeros, small file, visible artifacts
+```
+
+The visible artifacts of JPEG follow directly from the design. Because blocks are processed independently, heavy quantization makes block boundaries visible as a faint grid, the familiar blocking artifact. Sharp edges acquire ringing or mosquito noise, halos of spurious pattern, because representing a hard edge needs high frequencies that quantization removed. Smooth gradients such as skies break into bands. Knowing the mechanism tells you the remedies: raise quality for images with edges and gradients, avoid re-saving JPEGs repeatedly, and never use JPEG for text, line art, or screenshots when a lossless format is available.
+
+## How PNG works: prediction plus DEFLATE
+
+PNG, created in the mid-1990s as a patent-free replacement for GIF, is lossless and built from two ideas: per-row prediction filters, and the DEFLATE algorithm, the same compression used in zip and gzip, combining LZ77 pattern matching with Huffman coding.
+
+Before compression, each row of pixels passes through a filter chosen from five options: None, Sub, Up, Average, and Paeth. A filter replaces each byte with the difference between it and a prediction based on neighbouring bytes already seen: the pixel to the left, the pixel above, an average of the two, or a more sophisticated Paeth predictor that picks whichever neighbour best fits the local gradient. In smooth regions the predictions are excellent, so the differences cluster near zero, and small repeated values are exactly what DEFLATE compresses well.
+
+| PNG filter | Prediction based on | Suits |
+| --- | --- | --- |
+| None | Nothing | Already noisy data |
+| Sub | Pixel to the left | Horizontal gradients |
+| Up | Pixel above | Vertical gradients |
+| Average | Mean of left and above | Smooth two-dimensional areas |
+| Paeth | Best of left, above, upper-left | Edges and mixed content |
+
+PNG also supports a palette mode, storing an index into a table of up to 256 colours instead of full RGB values, which shrinks flat-colour graphics further, and an alpha channel for transparency, which JPEG entirely lacks. Its weakness is photographic content: sensor noise defeats prediction, differences stay large and varied, and DEFLATE finds few patterns, so a photograph in PNG may be five to ten times the size of a good JPEG of the same image. PNG is the right tool for graphics, screenshots, diagrams, icons, and anything with text or transparency, and the wrong tool for camera photos.
+
+<Callout title="Why screenshots balloon as JPEG and photos balloon as PNG" tone="orange">
+JPEG discards high-frequency detail, which is exactly what text edges are made of, so screenshots turn fuzzy. PNG must reproduce every noisy photographic pixel exactly, so photos stay huge. Match the format to the content before tuning anything else.
+</Callout>
+
+## WebP: a newer codec in a still-image wrapper
+
+WebP, released by Google in 2010, is derived from the VP8 video codec, and it offers both lossy and lossless modes plus transparency and animation in a single format. Lossy WebP improves on JPEG through better prediction: instead of treating each block in isolation, it predicts a block's content from already-decoded neighbouring pixels, using several directional modes, then transforms and quantizes only the residual difference between prediction and reality. Predicting well means smaller residuals, which quantize to fewer bits at the same quality.
+
+In practice, lossy WebP typically produces files roughly a quarter to a third smaller than JPEG at comparable visual quality, and lossless WebP is often smaller than PNG for the same pixels. For years its limitation was support: Safari added WebP decoding only in 2020, so sites needed fallbacks. That era is largely over, and WebP is now a safe default for web delivery, with JPEG retained as a fallback for very old clients and for contexts outside the browser.
+
+## AVIF and the frontier
+
+AVIF, based on the AV1 video codec, pushes the same ideas further: more prediction modes, larger and more flexible transform blocks, better entropy coding, and support for high dynamic range and wide colour gamuts. It commonly beats WebP by a further noticeable margin at the same quality, especially at low bitrates where its preservation of gradients avoids the banding that plagues older formats. The costs are encoding time, which can be many times slower than JPEG or WebP, and somewhat less universal support in older software, though all major browsers now decode it.
+
+| Format | Lossy or lossless | Transparency | Typical strength | Typical weakness |
+| --- | --- | --- | --- | --- |
+| JPEG | Lossy | No | Universal photo support | Artifacts on text and edges |
+| PNG | Lossless | Yes | Graphics, text, screenshots | Huge for photographs |
+| WebP | Both | Yes | Smaller than JPEG and PNG | Older software support |
+| AVIF | Both | Yes | Smallest at same quality, HDR | Slow encoding |
+
+## The quality and size tradeoff in practice
+
+Every lossy encoder offers a dial, and the relationship it controls is sharply non-linear. Moving from quality 95 to quality 85 in JPEG often halves the file with almost no visible change, because the highest quality settings spend many bits preserving detail nobody can see. Moving from 60 to 40 saves comparatively little more while artifacts become obvious. The sweet spot for web photographs usually sits around quality 75 to 85 for JPEG, with equivalent settings somewhat lower numerically for WebP and AVIF, since their quality scales are calibrated differently.
+
+```bash
+# Illustrative conversions with common tools
+cjpeg -quality 82 photo.ppm > photo.jpg
+cwebp -q 80 photo.png -o photo.webp
+avifenc --min 20 --max 32 photo.png photo.avif
+# Compare sizes, then view each at final display dimensions.
+```
+
+Dimensions matter as much as format. An image displayed at 800 pixels wide but delivered at 4000 pixels wide wastes bandwidth no codec can recover, and the browser's downscaling hides artifacts that a properly sized encode would not have needed quality to avoid. Resize first to the largest size actually needed, provide responsive variants for different screens, and only then tune quality. Metadata deserves a thought too: camera files carry EXIF data including location, which adds bytes and raises privacy questions, so stripping metadata on publication is both an optimisation and a safety measure.
+
+## Choosing a format: a decision guide
+
+For photographs on the web, serve AVIF or WebP with a JPEG fallback, sized to their display dimensions, at a quality verified visually. For logos, icons, diagrams, and screenshots, use PNG or lossless WebP, or better, SVG where the artwork is vector in nature, since a vector scales perfectly at a fraction of the size. For images needing transparency with photographic content, lossy WebP or AVIF with alpha replaces the old workaround of oversized PNGs. For archival masters, keep the original or a lossless copy and derive delivery formats from it, never the reverse, because lossy generations cannot be undone.
+
+The deeper principle unifies all of this: compression is applied perception. JPEG trusts that you will not miss colour detail and fine texture. PNG trusts that your graphics repeat and predict well. WebP and AVIF trust that neighbouring pixels predict each other and that smarter entropy coding finds bits Huffman left behind. Understanding what each format believes about your image lets you predict where it will shine and where it will fail, and that prediction, more than any single quality number, is what produces small files that still look like the pictures you meant to publish.
+
+## Key takeaways
+
+- Lossless compression reproduces pixels exactly by exploiting redundancy; lossy compression discards imperceptible detail for far smaller files, at the cost of generational loss.
+- JPEG separates brightness from colour, subsamples chroma, applies the DCT to 8x8 blocks, and discards detail through quantization controlled by the quality setting.
+- JPEG artifacts, blocking, ringing, and banding, follow from its design, so it suits photographs and fails on text, line art, and screenshots.
+- PNG predicts each row with filters such as Sub, Up, and Paeth, then compresses the differences with DEFLATE, making it ideal for graphics and transparency but huge for photos.
+- WebP adds block prediction, arithmetic coding, and alpha support, typically beating JPEG by a quarter to a third at the same quality.
+- AVIF goes further with AV1 techniques and HDR support, at the cost of slow encoding.
+- The quality dial is non-linear: moderate settings halve file size with little visible change, while extreme settings add artifacts for small gains.
+- Resize to display dimensions first, strip unneeded metadata, keep lossless masters, and derive delivery formats from them.
+
+<ToolLinks tools={[{name:'Image Compressor',url:'https://meridianparagon.com/image-compressor',note:'Compress images to reduce file size'}, {name:'Image Resizer',url:'https://meridianparagon.com/image-resizer',note:'Resize an image to new dimensions'}, {name:'Compress Image to KB',url:'https://meridianparagon.com/compress-image-to-kb',note:'Compress an image to a target size in kilobytes'}, {name:'Bulk Image Resizer',url:'https://meridianparagon.com/bulk-image-resizer',note:'Resize many images at once'}, {name:'EXIF Viewer Remover',url:'https://meridianparagon.com/exif-viewer-remover',note:'View and remove EXIF metadata from photos'}]} />
+

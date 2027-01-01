@@ -1,0 +1,94 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every program has to become machine code eventually, but the interesting question is when, and with how much knowledge about the program that will actually run. A just-in-time compiler, or JIT, makes that decision while the program is already executing: it watches which code runs often, which types flow through which variables, and which branches are taken, then compiles the hot parts into native code specialised for exactly that behaviour. Done well, this produces programs that start quickly, adapt to their workload, and in some cases outperform code compiled ahead of time, because the compiler knows things no static compiler could ever prove. Understanding JIT compilation explains a surprising amount of everyday behaviour, from why a Java service needs warmup before it reaches full speed to why a JavaScript benchmark can collapse when a single object changes shape.
+
+## Three ways to run a program: interpret, compile ahead, compile just in time
+
+An interpreter executes a program by walking its representation, usually bytecode, instruction by instruction. Each bytecode triggers a dispatch to a handler that performs the operation and moves to the next instruction. Interpreters start instantly, use little memory, and are comparatively simple to make correct and portable, which is why almost every managed runtime includes one. Their weakness is overhead: dispatch, operand decoding, type checks, and generic handling of every possible case are repeated on every execution, even when the same line runs a million times with the same types. A tight numeric loop in a pure interpreter may run ten to fifty times slower than native code.
+
+Ahead-of-time compilation, or AOT, translates the whole program to native code before it runs, as with C, C++, Rust, and Go. Startup is fast because no compilation happens at launch, performance is predictable, and the compiler can spend minutes optimising. But an AOT compiler must be conservative. It cannot assume that a virtual method will always resolve to one implementation, that an integer will never overflow into a different representation, or that a field will always hold a small integer, because any of those assumptions could be violated by input it has never seen. It must emit code that is correct for every legal execution, including rare ones, and it often cannot inline across dynamic boundaries at all.
+
+JIT compilation sits between these extremes and tries to take the best of both. Execution begins in an interpreter or a very fast baseline compiler, so startup stays responsive. As the program runs, the runtime profiles behaviour. Code that runs frequently is handed to an optimising compiler, which uses the observed profile to make aggressive assumptions, inlining, specialising types, removing checks, and unrolling loops. If an assumption later turns out to be wrong, the runtime can fall back, discarding the optimised code and resuming in a safer tier.
+
+<Callout title="The one-sentence summary">
+A JIT compiler profiles a running program, compiles only the hot code, specialises that code for the types and branches actually observed, and keeps a safe fallback ready for the moment reality disagrees with its assumptions.
+</Callout>
+
+## Profiling: finding the hot code
+
+Compiling everything with an optimising compiler would be wasteful. Most code in a large application runs rarely or never during a given execution: error handlers, setup paths, rarely used features, and library code for cases that do not occur. Optimising compilers are also expensive, consuming CPU time and memory that compete with the application itself. Profiling exists to spend that budget where it matters.
+
+The simplest profile is a counter. Each method or loop carries an invocation counter and a back-edge counter that increments when a loop jumps back to its start. When a counter crosses a threshold, the method is considered hot and queued for compilation. More informative profiling records what happened, not just how often. Branch profiles note how frequently each direction of a conditional was taken. Type profiles record the concrete classes seen at a call site or field load. Value profiles can note that a variable was almost always a particular constant or within a small range. Modern runtimes gather much of this information cheaply inside the interpreter and baseline tiers, using counters and small per-site records, sometimes called feedback vectors in V8 or method data in HotSpot.
+
+## Inline caches and the shape of objects
+
+Dynamic languages pose a particular challenge: an expression such as `obj.x` or `obj.method()` has no fixed meaning until runtime, because different objects can have different layouts and different methods. Looking up a property by name in a hash table on every access would be far too slow. Inline caches solve this by remembering the answer at each individual call site.
+
+The key enabling idea is that objects created in the same way tend to share the same structure. V8 calls this structure a hidden class or map; other runtimes call it a shape. When properties are added in the same order, objects share a shape, and the offset of each property within the object is fixed for that shape. An inline cache at a load site stores the last shape seen and the offset that worked for it. On the next execution, the generated code compares the object shape with the cached shape; if they match, it loads from the known offset directly, with no name lookup at all. If a second shape appears, the cache can grow into a small polymorphic cache holding a few shape-and-offset pairs, checked in sequence. If too many shapes appear, the site becomes megamorphic and falls back to a slower generic lookup, because checking a long list costs more than the general path.
+
+```text
+Inline cache at the site  obj.x
+
+  monomorphic:   shape A -> offset 16        (fastest, one compare)
+  polymorphic:   shape A -> offset 16
+                 shape B -> offset 24        (a few compares)
+  megamorphic:   too many shapes             (generic lookup)
+
+  A shape change means a new offset, so the cache must miss,
+  update itself, and only then return the correct value.
+```
+
+## Speculative optimisation and deoptimisation
+
+Speculation is what separates a JIT from a merely late AOT compiler. An optimising JIT assumes that the future will resemble the profiled past: this call site will keep receiving the same class, this branch will keep going the same way, this array will keep holding packed integers, this method will not be overridden by a subclass loaded later. Under those assumptions it can inline aggressively, hoist checks out of loops, replace virtual dispatch with a direct call, represent numbers as unboxed machine integers or doubles, and remove bounds checks it believes are redundant.
+
+Every speculation needs a guard, a cheap check that the assumption still holds, and a recovery plan for when it does not. That recovery is deoptimisation. When a guard fails, the runtime must reconstruct the interpreter state that corresponds to the current point in the optimised code, including local variables, operand stack contents, and the exact bytecode position, then resume execution in the interpreter or a lower tier. To make this possible, the compiler records deoptimisation metadata at every point where a guard can fail, mapping machine registers and stack slots back to logical program values. Objects that were scalar-replaced, meaning their fields were kept in registers instead of allocated on the heap, may need to be materialised during deoptimisation, which is why escape analysis and deoptimisation metadata are designed together.
+
+<Callout title="Speculation is a bet with an exit plan" tone="orange">
+Optimised JIT code is fast because it assumes the profiled past will repeat. Guards check those assumptions cheaply, and deoptimisation rebuilds a safe interpreter state when a guard fails. Performance collapses when the bet keeps losing, not when it is placed.
+</Callout>
+
+## Tiered compilation in V8 and HotSpot
+
+Real runtimes do not have one compiler; they have tiers, trading compilation speed against code quality. Lower tiers compile quickly and gather profile data. Higher tiers compile slowly, optimise hard, and are reserved for code proven hot. Tiered compilation keeps startup fast, avoids wasting the optimising compiler on cold code, and gives the top tier a rich profile to work from.
+
+V8, the JavaScript engine in Chrome and Node.js, illustrates the modern pipeline. Ignition is a bytecode interpreter that also collects feedback into vectors attached to functions. Sparkplug is a fast baseline compiler that translates bytecode to native code with minimal analysis, mainly removing interpreter dispatch overhead. Maglev is a mid-tier optimising compiler that uses feedback to generate better code quickly, with a simpler intermediate representation than the top tier. TurboFan is the top-tier optimising compiler, performing speculative inlining, escape analysis, loop optimisation, and advanced instruction selection, at the cost of much longer compile times and higher memory use.
+
+HotSpot, the Java virtual machine, follows a similar philosophy with different names. The interpreter runs first, with profiling. C1 is a fast client compiler producing decent code with profiling instrumentation, suitable for code that is warm but not critical. C2 is the heavy server compiler, performing aggressive inlining, loop unrolling, vectorisation, and escape analysis for the hottest methods. Tiered compilation moves methods from interpreter to C1 with full profiling, then to C2 once they prove truly hot, so C2 receives accurate branch and type profiles instead of guessing.
+
+| Runtime | Interpreter | Baseline or mid tier | Top tier | Notes |
+| --- | --- | --- | --- | --- |
+| V8 | Ignition | Sparkplug, then Maglev | TurboFan | Feedback vectors drive speculation |
+| HotSpot | Template interpreter | C1 with profiling | C2 | Tiered compilation by counters |
+| JavaScriptCore | LLInt | Baseline JIT, DFG | FTL | FTL historically used LLVM |
+| .NET | None by default | Tier 0 quick JIT | Tier 1 optimised JIT | Tiered compilation with PGO |
+
+## On-stack replacement and long-running loops
+
+Method-level thresholds have a blind spot: a single long-running loop inside a method invoked only once. A program that enters a loop for a billion iterations would never return to trigger recompilation if the runtime only checked at method entry. On-stack replacement, or OSR, fixes this. When a loop back-edge counter crosses a threshold, the runtime compiles an OSR version of the method whose entry point is the loop header, then transfers the live interpreter frame, locals and stack included, into the compiled code mid-execution. The loop continues in native code without restarting or losing state.
+
+## Warmup: the visible cost of learning
+
+Warmup is the period during which a JIT-compiled program runs slower than its eventual steady state, while interpreters gather profiles, compilers queue work, code is replaced tier by tier, and caches fill. For a long-running server this is a small tax paid once. For short-lived processes, command-line tools, serverless functions, and tests, warmup may be most of the execution, and a JIT can be a net loss compared with AOT or even a good interpreter.
+
+## Graal, native image, and the AOT tradeoff
+
+Graal is a JIT compiler written in Java that can plug into HotSpot, and it also powers GraalVM Native Image, which compiles Java programs ahead of time into standalone executables. Native Image performs aggressive closed-world analysis: it assumes the set of classes and methods is known at build time, removes unreachable code, and produces a binary with very fast startup and low memory footprint. The tradeoff is the loss of runtime adaptation. Without a JIT, there is no speculative optimisation based on live profiles, no dynamic class loading in the general case, and reflection must be declared in advance so the analysis can see it. Peak throughput for long-running, profile-sensitive workloads can be lower than a fully warmed HotSpot, while startup and footprint are dramatically better.
+
+## Practical consequences for developers
+
+Several everyday rules follow directly from these mechanisms. Keep hot functions monomorphic: pass consistent object shapes and types so inline caches stay small and speculation holds. Avoid changing object shape after creation, especially adding properties in different orders or deleting them, because shape transitions invalidate cached offsets. Prefer stable array element kinds; mixing integers, doubles, and objects in one array forces generic handling. Do not judge performance from the first run of anything, and be suspicious of benchmarks that a JIT could optimise away entirely, such as loops whose results are unused.
+
+## Key takeaways
+
+- Interpreters start fast but repeat dispatch and generic checks forever, while AOT compilers are predictable but must stay correct for every possible input.
+- A JIT profiles running code and compiles only the hot parts, specialising them for observed types, shapes, and branch behaviour.
+- Invocation and back-edge counters find hot methods and loops, while branch and type profiles tell the compiler what to assume.
+- Inline caches remember shape-to-offset answers at each site, staying fast while sites remain monomorphic and degrading when shapes multiply.
+- Speculative optimisation inlines and removes checks under guards, and deoptimisation rebuilds interpreter state when a guard fails.
+- Tiered compilation in V8 and HotSpot trades compile speed against code quality, reserving TurboFan or C2 for code proven hot.
+- On-stack replacement moves a long-running loop into compiled code mid-execution, and warmup is the visible cost of all this learning.
+- GraalVM Native Image trades runtime adaptation for instant startup and small footprint, so the right choice depends on process lifetime.
+
+<ToolLinks tools={[{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format generated or minified code so hot paths are easier to read'}, {name:'JavaScript Minifier',url:'https://meridianparagon.com/javascript-minifier',note:'Shrink scripts before delivery to cut parse and compile time'}, {name:'JSON to Code',url:'https://meridianparagon.com/json-to-code',note:'Turn JSON payloads into typed structures with stable shapes'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Check regular expressions that engines may compile just in time'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through thresholds, ratios, and warmup arithmetic'}]} />

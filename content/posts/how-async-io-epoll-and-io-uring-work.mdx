@@ -1,0 +1,147 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every fast server eventually runs into the same wall: most of its time is not spent computing, but waiting. Waiting for a client to send the next byte, waiting for a disk to return a block, waiting for a database on another machine to answer. A program that waits naively can serve only a handful of clients at once, while a program that waits cleverly can hold a hundred thousand connections open on modest hardware.
+
+## Blocking I/O and the thread-per-connection trap
+
+The simplest way to read from a socket is to call read and let the operating system put your thread to sleep until data arrives. This is blocking I/O, and it is beautifully easy to reason about: code reads top to bottom, one request at a time, exactly as the programmer wrote it.
+
+The trap is scale. A thread is not free. Each one carries a stack, typically megabytes of virtual address space and at least several kilobytes of committed memory, plus kernel bookkeeping for scheduling. Ten thousand mostly idle connections means ten thousand mostly idle threads, and the scheduler must still wade through them.
+
+<Callout title="The one-sentence summary">
+Blocking I/O spends a thread to wait; readiness-based I/O such as epoll lets one thread wait on thousands of sockets at once; completion-based I/O such as io_uring goes further and lets the kernel do the transfer itself, reporting only when the work is finished.
+</Callout>
+
+## Non-blocking I/O: never sleep inside a read
+
+The first step away from threads is to put a file descriptor into non-blocking mode. A read on such a descriptor never sleeps. If data is available, it returns the data. If no data is available, it returns immediately with the error EAGAIN, meaning try again later. A write behaves symmetrically: it writes as much as the socket buffer can currently accept, which may be less than you offered, or nothing at all, and reports EAGAIN when the buffer is full.
+
+Non-blocking mode alone is not a solution; it merely converts waiting into a question. If a program simply loops calling read on ten thousand sockets, it burns a CPU core asking questions whose answer is almost always no. What the program needs is an efficient way to ask the kernel a collective question: of all these descriptors, which ones are ready right now, and please wake me only when at least one is.
+
+```c
+int flags = fcntl(fd, F_GETFL, 0);
+fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+ssize_t n = read(fd, buf, sizeof buf);
+if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    // No data yet. Do not spin: register interest and wait elsewhere.
+} else if (n == 0) {
+    // Peer closed the connection.
+}
+```
+
+## select and poll: the first generation
+
+The oldest readiness API is select, inherited from BSD Unix. The program builds a bitmask of descriptors it cares about, passes it to the kernel, and the kernel blocks until at least one is ready, then returns a modified mask showing which ones. Poll, from System V, replaced the fixed-size bitmask with an array of structures, removing select's notorious limit of typically 1024 descriptors and allowing richer event types.
+
+Both share a fatal scaling flaw: the work per call is proportional to the total number of descriptors being watched, not to the number that are actually ready. Every call copies the entire watch list into the kernel, the kernel scans all of it, and the program then scans the result to find the few ready entries.
+
+| API | Origin | Cost per wait | Descriptor limit | Kernel remembers interest? |
+| --- | --- | --- | --- | --- |
+| select | BSD | O(total watched) | Usually 1024 | No |
+| poll | System V | O(total watched) | None practical | No |
+| epoll | Linux | O(ready) | None practical | Yes |
+| kqueue | FreeBSD, macOS | O(ready) | None practical | Yes |
+| io_uring | Linux | O(completed) | None practical | Yes, plus does the I/O |
+
+## epoll: readiness with a memory
+
+Epoll, introduced in Linux 2.6, fixes the scaling flaw by splitting the operation in two. First, the program creates an epoll instance and registers its interest in descriptors once, using epoll_ctl to add, modify, or remove them. The kernel stores that interest in an efficient data structure, internally a red-black tree of watched descriptors plus a ready list.
+
+This inversion, from polling everything to being handed a ready list, is what makes the single-threaded event loop viable at scale. One thread can own an epoll instance, loop over epoll_wait, and service whichever sockets are ready, while idle connections sit in kernel structures consuming little more than a socket buffer and a file descriptor.
+
+```c
+int ep = epoll_create1(0);
+struct epoll_event ev = { .events = EPOLLIN, .data.fd = listen_fd };
+epoll_ctl(ep, EPOLL_CTL_ADD, listen_fd, &ev);
+
+struct epoll_event events[128];
+for (;;) {
+    int n = epoll_wait(ep, events, 128, -1);
+    for (int i = 0; i < n; i++) {
+        if (events[i].data.fd == listen_fd) accept_new_clients();
+        else service_client(events[i].data.fd, events[i].events);
+    }
+}
+```
+
+## Level-triggered versus edge-triggered
+
+Epoll offers two notification semantics, and choosing between them shapes the whole program. In level-triggered mode, the default, epoll_wait reports a descriptor as ready for as long as the readiness condition holds: if a socket has unread data, every wait returns it until the data is drained. This is forgiving.
+
+In edge-triggered mode, requested with EPOLLET, the kernel reports a descriptor only when its state changes: when new data arrives on a previously empty socket, for example. If the program reads only part of the data and waits again, no further notification comes, because no new edge occurs; the remaining bytes sit stranded until more data arrives.
+
+<Callout title="Edge-triggered means drain until EAGAIN" tone="orange">
+With edge-triggered epoll, a single read per event is a bug waiting for the right packet sizes to expose it. Always loop until EAGAIN on reads, writes, and accepts, or stay level-triggered and let the kernel remind you.
+</Callout>
+
+## kqueue: the BSD answer, and a broader idea
+
+The BSD family solved the same problem with kqueue, present in FreeBSD, OpenBSD, NetBSD, and macOS. Like epoll, kqueue separates registration from waiting: a program submits changes describing events of interest and receives events back, with cost proportional to activity rather than to total watched descriptors. Kqueue is in some respects more general than epoll.
+
+The practical consequence for developers is that readiness-based event loops are portable in concept even where the system calls differ. A program structured around registering interest and reacting to readiness notifications can be moved between Linux and macOS with a thin abstraction layer, which is exactly what runtimes like Node.js and Python's asyncio do under the hood.
+
+## Readiness versus completion
+
+Everything so far shares one model: the kernel tells you a descriptor is ready, and then you perform the transfer yourself with read or write. This is readiness notification. It has an inherent inefficiency that became more visible as hardware got faster: each transfer still costs system calls, and a busy server may make millions of them per second, each crossing the user-kernel boundary, copying data, and returning.
+
+Completion-based I/O inverts the model. Instead of asking whether you may read, you hand the kernel a description of the read you want, including the buffer to fill, and the kernel performs it, notifying you when it is done. Windows has offered this model for decades through I/O Completion Ports, which is why high-performance Windows servers were structured differently from their Unix counterparts.
+
+## io_uring: rings shared with the kernel
+
+Io_uring, introduced in Linux 5.1 and rapidly matured since, is built around two ring buffers shared between the program and the kernel in memory both can access. The submission queue holds submission queue entries, each describing an operation: read this descriptor into this buffer, write that buffer to that socket, accept a connection, open a file, send a message, and dozens of other operation types.
+
+Because the rings are shared memory, submitting work usually requires no system call at all. The program writes entries into the submission ring, advances a tail pointer, and, in the common case, makes a single io_uring_enter call to tell the kernel new work exists, or in polling mode lets a kernel thread notice on its own.
+
+That last point deserves emphasis. Epoll works for sockets and pipes, but regular files are always considered ready, so readiness notification is useless for disk I/O; a read from a file either hits the page cache or blocks the thread while the disk works. Traditional asynchronous file I/O on Linux was widely regarded as broken.
+
+```c
+// Sketch: queue a read, submit in batch, harvest completions.
+struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+io_uring_prep_read(sqe, fd, buf, sizeof buf, 0);
+io_uring_sqe_set_data(sqe, conn);   // tag to recognise the completion
+io_uring_submit(&ring);             // one call for many queued ops
+
+struct io_uring_cqe *cqe;
+io_uring_wait_cqe(&ring, &cqe);
+ssize_t n = cqe->res;               // bytes read, or negative errno
+io_uring_cqe_seen(&ring, cqe);      // release the completion slot
+```
+
+## The C10K lesson and what actually bottlenecks
+
+The enduring lesson of C10K is not a specific API but a principle: the cost of an idle connection should approach the cost of the memory needed to describe it, and the cost of discovering work should be proportional to the work, not to the number of things being watched.
+
+It is also worth remembering what event loops do not solve. A single-threaded loop that performs CPU-heavy work, parsing a huge payload, compressing, encrypting, blocks every other connection while it computes. Real servers therefore combine models: an event loop per core, several loops sharing a listening socket, and thread pools or worker processes for blocking or CPU-bound work.
+
+## Backpressure: the discipline event loops demand
+
+Asynchronous I/O makes it easy to accept work faster than you can finish it, which creates the problem of backpressure: what happens when a producer outruns a consumer. If a server reads requests eagerly but writes responses to a slow client, response data accumulates in memory. If it reads from a fast disk to feed a slow socket, buffers grow without bound.
+
+The standard techniques are variations on one idea: stop reading when downstream is full, and resume when it drains. Concretely, a program tracks how much unsent data each connection holds; when that exceeds a high-water mark, it deregisters read interest for that connection, or simply stops issuing reads, and re-enables reading when the buffer falls below a low-water mark.
+
+<Callout title="Backpressure is a correctness issue">
+Unbounded buffering turns a slow consumer into an out-of-memory crash. Every stage that can outrun the next needs a bound, a high-water mark, and a plan for pausing its producer.
+</Callout>
+
+## Choosing a model today
+
+For most application developers, the choice is made by the runtime: Node.js, Go, Python asyncio, Rust's Tokio, and Java's Netty all present their own abstractions over epoll, kqueue, or completion ports, and increasingly over io_uring where available. What matters is understanding the model underneath well enough to predict behaviour: why a blocking call inside an event handler stalls everything, why partial writes must be buffered and resumed on writability events, why edge-triggered loops must drain to EAGAIN, and why completion-based APIs force you to keep buffers alive until the kernel says it is finished with them.
+
+The trajectory is clear. Readiness APIs solved the waiting problem; io_uring is solving the transfer problem, unifying network and storage I/O under one low-overhead, batch-friendly mechanism. But the principles, never spend a thread merely to wait, make discovery cost proportional to activity, and bound every queue, will outlast any particular system call.
+
+## Key takeaways
+
+- Blocking I/O spends a thread per connection, which collapses at scale because idle connections still cost stacks and scheduler attention.
+- Non-blocking descriptors return EAGAIN instead of sleeping, turning waiting into a question the kernel must answer efficiently.
+- select and poll cost O(total watched) per call; epoll and kqueue register interest once and report only ready descriptors, making idle connections nearly free.
+- Level-triggered epoll reminds you while data remains; edge-triggered notifies once per change and requires draining until EAGAIN.
+- Readiness APIs tell you a transfer may proceed; completion APIs such as io_uring perform the transfer and report the result.
+- io_uring uses shared submission and completion rings to batch operations with minimal system calls, and handles files and sockets uniformly.
+- The C10K principle is that discovery cost should track activity, not connection count, and idle connections should cost little more than their state.
+- Event loops remove the natural brake of blocking writes, so explicit backpressure with bounded buffers and high-water marks is essential.
+
+<ToolLinks tools={[{name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Check whether a host and port are reachable'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Look up details for an IP address'}, {name:'Subnet Calculator',url:'https://meridianparagon.com/subnet-calculator',note:'Calculate subnet ranges and host counts'}, {name:'Cron Expression Explainer',url:'https://meridianparagon.com/cron-expression-explainer',note:'Explain a cron schedule in plain language'}, {name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Send test requests to an API endpoint'}]} />
+
+

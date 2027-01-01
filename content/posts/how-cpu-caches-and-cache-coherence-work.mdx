@@ -1,0 +1,111 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A modern processor core can execute several instructions in the time it takes to fetch a single value from main memory. That gap, the memory wall, shapes how fast software actually runs: two programs with the same instruction count can differ tenfold in speed purely through data placement. CPU caches are the hardware answer to that gap: small, fast memories placed between the core and main memory that automatically keep copies of recently used data. Understanding how they are organised, how multiple cores keep their copies consistent, and how ordinary code accidentally defeats them is essential knowledge for anyone writing performance-sensitive software.
+
+## The memory wall and the locality bet
+
+DRAM is built for capacity and cost per bit, not latency. A random access to main memory typically takes roughly sixty to one hundred nanoseconds, during which a three-gigahertz core could in principle retire hundreds of instructions. SRAM, the technology used for caches, is far faster but far more expensive per bit, so only a few megabytes of it can sit on the processor die. The entire cache design is a bet on locality, the observation that programs do not access memory uniformly. Temporal locality means data used once is likely to be used again soon, as with loop variables and frequently called functions. Spatial locality means data near a recently used address is likely to be used soon, as with array elements and object fields. Caches exploit both: they keep recently used blocks, and they fetch memory in chunks larger than the single value requested.
+
+<Callout title="The one-sentence summary">
+Caches bet on locality: keep recently used blocks of memory in small fast SRAM near each core, fetch them in fixed-size lines, and use a coherence protocol so that every core sees a consistent view of shared data.
+</Callout>
+
+When the bet pays off, the core reads from cache in a few cycles and never waits for DRAM. When it fails, the core stalls, or at best does other independent work while the miss is resolved. Out-of-order execution hides some latency, but a loop chained on cache misses will still crawl.
+
+## The cache hierarchy: L1, L2, and L3
+
+Caches are arranged in levels, each larger and slower than the one before. The level-one cache sits closest to the core and is usually split into separate instruction and data caches, because fetching instructions and loading data happen in parallel every cycle and would otherwise contend for the same ports. A typical L1 data cache holds thirty-two or forty-eight kilobytes and answers in about four or five cycles. The level-two cache is private to each core in most modern designs, holds a few hundred kilobytes to a few megabytes, and answers in roughly twelve to twenty cycles. The level-three cache is shared among cores, often tens of megabytes, and answers in thirty to fifty cycles, still much faster than DRAM.
+
+| Level | Typical size | Typical latency | Shared or private | Role |
+| --- | --- | --- | --- | --- |
+| L1 instruction | 32 KB | ~4 cycles | Private per core | Feeds instruction fetch |
+| L1 data | 32-48 KB | ~4-5 cycles | Private per core | Serves loads and stores |
+| L2 | 256 KB - 2 MB | ~12-20 cycles | Private per core | Backs up L1, holds hot working set |
+| L3 | 8-64 MB | ~30-50 cycles | Shared across cores | Last stop before DRAM, aids sharing |
+| DRAM | Gigabytes | ~200+ cycles | Whole system | Main memory |
+
+## Cache lines, sets, and associativity
+
+Caches do not store individual bytes or words. They store cache lines, fixed-size blocks of memory, almost universally sixty-four bytes on current x86 and ARM processors. When a core loads a single byte that is not cached, the hardware fetches the entire sixty-four-byte line containing it. The next accesses to neighbouring bytes then hit. This is spatial locality made concrete, and it is why iterating an array sequentially is fast while jumping randomly through the same array is slow: the sequential walk uses every byte of every line it fetches, while the random walk may use eight bytes out of each sixty-four.
+
+To find a line quickly, the cache divides its storage into sets. An address is split into three parts: an offset within the line, an index selecting the set, and a tag identifying which block of memory is stored. Each set contains several slots, called ways, and the number of ways is the associativity. A direct-mapped cache has one way per set, so each memory block can live in exactly one place. A fully associative cache lets a block live anywhere, which is flexible but expensive to search. Real caches compromise: L1 is often eight-way set associative, L2 and L3 are typically twelve to sixteen ways or more. On a lookup, the hardware checks all ways in the selected set in parallel, comparing tags to find a match.
+
+```text
+Address bits for a 32 KB, 8-way cache with 64-byte lines:
+  64-byte line        -> 6 offset bits
+  32768 / (64 * 8)    -> 64 sets -> 6 index bits
+  remaining high bits -> tag
+
+  [ tag ............ | index (6) | offset (6) ]
+```
+
+Associativity matters because addresses that map to the same set compete for its ways. If a program repeatedly touches more hot blocks that share a set than there are ways, they evict each other constantly, even though the cache as a whole is mostly empty. This is one reason power-of-two strides can be pathological: array elements separated by exactly the cache size, or by a large power of two, often map to the same sets. Padding, skewing, or changing traversal order can remove conflicts that no amount of algorithmic tuning would fix.
+
+## Hits, misses, and the three kinds of miss
+
+A hit means the line was present; a miss means it had to be fetched from a lower level or DRAM. Misses are traditionally classified into three kinds. Compulsory misses happen the first time a block is touched and cannot be avoided, though prefetching can hide them. Capacity misses happen when the working set is larger than the cache, so blocks are evicted before reuse. Conflict misses happen when the working set fits overall but too many blocks map to the same set. The classification is diagnostic: capacity misses call for smaller data or better reuse, conflict misses call for different layout or strides, and compulsory misses call for prefetching or streaming.
+
+## Replacement and write policies
+
+When a set is full, the cache evicts a victim using an approximation of least-recently-used order that protects lines which have been reused. Most caches are write-back: stores mark a line dirty and it reaches memory only on eviction. Stores usually allocate, fetching the line first so its other bytes are preserved; non-temporal stores bypass the cache for streaming output that will not be reread.
+
+## The coherence problem
+
+Private caches create an obvious danger. If two cores each hold a copy of the same line and one core writes to it, the other core must not keep reading the stale copy. Cache coherence is the set of rules guaranteeing that all cores observe a consistent view of each memory location, so that a read returns the most recently written value according to the system's ordering rules. Coherence is about a single address; the broader question of ordering between different addresses is the memory consistency model, which is why atomics and fences exist in programming languages. But coherence is the foundation: without it, even a simple flag shared between threads would be unreliable.
+
+Early systems snooped a shared bus for other cores' transactions; modern many-core processors use directories that record which cores hold each line and send targeted messages. Either way, the logical protocol is most often described as MESI, named for its four states.
+
+| State | Meaning | Can read? | Can write? | Other copies? |
+| --- | --- | --- | --- | --- |
+| Modified | Dirty, only copy, differs from memory | Yes | Yes | No |
+| Exclusive | Clean, only copy, matches memory | Yes | Yes, becomes Modified | No |
+| Shared | Clean, may be in other caches too | Yes | No, must upgrade first | Possibly |
+| Invalid | Not present or stale | No | No | Irrelevant |
+
+The rules are simple to state. A core may read a line it holds in Modified, Exclusive, or Shared state. To write, it must hold the line in Modified or Exclusive state, meaning it is the sole owner. If it holds the line Shared and wants to write, it sends an upgrade or read-for-ownership request; other cores invalidate their copies and acknowledge, and only then does the write proceed. If a core wants to read a line that another core holds Modified, the owner supplies the current data, possibly through the shared cache, and both end up Shared. Variants add states for optimisation, such as Owned in MOESI, where a dirty line can be shared without writing back to memory, or Forward in MESIF, where one sharer is designated to answer requests. The names differ, but the invariant never changes: many readers or one writer, never both.
+
+<Callout title="Many readers or one writer" tone="orange">
+Coherence enforces a readers-writer rule per cache line. Shared reading is cheap and scales beautifully. The moment one core writes, every other copy must be invalidated, and that invalidation traffic is the hidden cost behind many multithreading slowdowns.
+</Callout>
+
+## False sharing: the silent performance killer
+
+Coherence operates on whole lines, not on individual variables. That granularity creates false sharing: two threads writing to different variables that happen to sit in the same sixty-four-byte line will invalidate each other's copies on every write, even though they never touch the same data. The program is logically correct and logically independent, yet it performs as if the threads were fighting over one variable. Counters in an array, per-thread statistics in a struct, or head and tail pointers of a queue placed side by side are classic victims.
+
+```c
+// Two counters in one 64-byte line: false sharing
+struct counters {
+    long thread_a_count;   // written by thread A
+    long thread_b_count;   // written by thread B
+};
+
+// Padded apart: each counter owns its line
+struct padded_counters {
+    alignas(64) long thread_a_count;
+    alignas(64) long thread_b_count;
+};
+```
+
+The fix is layout: pad hot per-thread fields to separate lines, align them to sixty-four bytes, or restructure so that data written by different threads lives in different allocations. Languages and libraries provide helpers for this, such as cache-line alignment attributes and padded atomic types. The trade-off is memory: padding wastes space, so it belongs on genuinely hot, contended fields, not on every struct. Profiling tools can flag lines with heavy cross-core traffic, which is often how false sharing is found in practice, since nothing in the source code looks wrong.
+
+## Prefetching: fetching before the miss
+
+Because compulsory and capacity misses cannot be eliminated, hardware tries to hide them by prefetching lines before they are demanded. Stride prefetchers notice sequential or regularly strided access and fetch ahead. Stream detectors track multiple flows. More advanced designs learn correlations between misses. Good prefetching turns a sequence of dependent stalls into a pipeline where data arrives just in time, and it is a major reason sequential scans run near memory bandwidth rather than at miss latency.
+
+## Designing cache-friendly code
+
+The practical rules follow directly from the mechanisms. Prefer contiguous arrays over scattered nodes, and iterate in storage order. Keep hot fields together and cold fields elsewhere, splitting structures so that a loop touching two fields does not drag eight unused fields through the cache in every line. This is the array-of-structures versus structure-of-arrays choice, and for large data the latter often wins. Reuse data while it is resident: block matrix operations so tiles fit in L1 or L2, and process data in passes that finish with a chunk before moving on. Avoid power-of-two strides in inner loops. Give each thread its own cache lines for anything it writes frequently, and share read-only data freely. Measure with hardware counters where possible, because intuition about which level a working set fits in is often wrong.
+
+## Key takeaways
+
+- The memory wall makes caches essential: DRAM latency is hundreds of cycles, while L1 answers in about four, so locality determines real speed.
+- L1 is small, split, and private; L2 is larger and private; L3 is large and shared, and each level filters traffic to the next.
+- Memory moves in sixty-four-byte cache lines, so sequential access uses every fetched byte and random access wastes most of them.
+- Set associativity balances flexibility and cost, but blocks mapping to the same set can evict each other in conflict misses.
+- Misses are compulsory, capacity, or conflict, and each kind points to a different fix: prefetching, smaller working sets, or better layout.
+- MESI coherence enforces many readers or one writer per line, with invalidation traffic whenever ownership changes hands.
+- False sharing occurs when independent variables share a line; padding hot per-thread fields to separate lines removes the hidden contention.
+- Hardware prefetchers reward predictable, contiguous access patterns, and cache-friendly layout beats manual tuning for most code.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert between bytes, kilobytes, megabytes, and larger units'}, {name:'Binary Hex Text Converter',url:'https://meridianparagon.com/binary-hex-text-converter',note:'Inspect addresses and values in binary and hexadecimal'}, {name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format code snippets for readability'}, {name:'Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure connection speed and latency'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through latency, bandwidth, and capacity arithmetic'}]} />

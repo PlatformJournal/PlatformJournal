@@ -1,0 +1,108 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every second, billions of TCP connections share links whose capacity nobody tells them about in advance. A connection may cross a fast data-centre fabric, a congested cable segment, a mobile radio link, and a home Wi-Fi hop in a single path, and the usable bandwidth of that path changes constantly as other traffic comes and goes. Congestion control is the mechanism that lets each sender discover, moment by moment, how much data it can safely have in flight. Get it wrong in one direction and the network sits idle; get it wrong in the other and queues overflow, packets drop, and latency explodes for everyone. This article explains how the classic algorithms work, why newer designs such as CUBIC and BBR behave so differently, and what bufferbloat and explicit congestion signals changed along the way.
+
+## The problem: sending into an unknown network
+
+TCP is a reliable, ordered byte stream, but reliability alone says nothing about rate. The sender controls two things: how many unacknowledged bytes it allows itself to have outstanding, called the congestion window or cwnd, and how quickly it releases new packets onto the wire. The receiver also advertises a receive window that limits buffering at the far end, but on most modern paths the congestion window is the binding constraint.
+
+The fundamental difficulty is that the network provides almost no explicit feedback. A sender cannot ask a router how much capacity is free; it must infer conditions from indirect, delayed signals: returning acknowledgements, changing round-trip time, packet loss, or explicit congestion marks. Every acknowledgement is both good news and a clock, so classic TCP is self-clocking: new packets are sent as old ones are acknowledged, pacing traffic to the rate at which the bottleneck delivers it.
+
+The quantity that matters most is the bandwidth-delay product, the amount of data that fills the pipe exactly. If a path delivers one hundred megabits per second with a round-trip time of fifty milliseconds, then roughly six hundred and twenty-five kilobytes must be in flight to keep it fully busy. Send less and capacity is wasted; send much more and the excess does not arrive faster, it simply waits in queues at the bottleneck router, adding delay and eventually being dropped.
+
+<Callout title="The one-sentence summary">
+Congestion control is a continuous experiment: the sender probes for more bandwidth by growing its window, interprets loss, delay, or explicit marks as evidence it went too far, and backs off, repeating this cycle for the life of the connection.
+</Callout>
+
+## Slow start: exponential probing at the beginning
+
+A new connection knows nothing about its path, so it begins cautiously with a small initial window, typically around ten segments on modern systems. During slow start, every acknowledgement that acknowledges new data grows the congestion window by roughly one segment. Because a full window of acknowledgements returns each round trip, the window approximately doubles per round-trip time. Despite the name, slow start is exponential; it is only slow compared with sending an entire file at once.
+
+This ramp lets a connection reach a large window quickly on a fast, empty path, which matters for short transfers. The risk is overshoot: doubling can pass the ideal window by a wide margin before the first sign of trouble returns. Slow start therefore ends at a threshold, ssthresh, on loss, or when pacing or limited slow start softens the ramp on very fast paths. The window at the first loss is remembered as evidence of where capacity roughly lies.
+
+## Congestion avoidance and AIMD
+
+Once slow start ends, TCP enters congestion avoidance, the steady-state regime where it probes gently. The classic rule, from the original Tahoe and Reno designs, is additive increase and multiplicative decrease, usually abbreviated AIMD. In each round trip without loss, the window grows by about one segment. When loss is detected, the window is cut sharply, typically halved, and the threshold is set to that reduced value.
+
+```text
+Classic AIMD behaviour per round-trip time:
+  no loss detected   ->  cwnd = cwnd + 1 segment   (additive increase)
+  loss detected      ->  ssthresh = cwnd / 2
+                         cwnd     = cwnd / 2        (multiplicative decrease)
+
+Result: a sawtooth window that climbs slowly,
+        falls abruptly, and climbs again.
+```
+
+AIMD produces the famous sawtooth: the window climbs until it overfills the bottleneck queue and a packet drops, falls back, and climbs again. Some loss is therefore the normal signal that keeps the algorithm calibrated, not an accident. Its deep virtue is fairness. If two flows both add one segment per round trip, the absolute difference between their windows stays constant; when both halve on loss, the difference shrinks. Repeated cycles drive competing flows toward equal shares when round-trip times are similar, which is why any replacement is judged partly on coexisting fairly with AIMD.
+
+## Loss detection, fast retransmit, and fast recovery
+
+Waiting for a retransmission timeout to notice loss would waste enormous time, because timeouts are deliberately conservative. TCP instead uses duplicate acknowledgements. When a segment is lost but later segments arrive, the receiver keeps acknowledging the last in-order byte, producing repeated acknowledgements with the same number. Three duplicate acknowledgements are taken as strong evidence that one segment is missing while the path itself is still delivering data. The sender then retransmits the missing segment immediately; this is fast retransmit.
+
+Fast recovery follows. Rather than collapsing the window as after a timeout, the sender halves it, sets the threshold accordingly, and keeps sending new data as acknowledgements arrive. Selective acknowledgement, or SACK, improves this by telling the sender exactly which blocks arrived, so multiple losses in one window can be repaired without retransmitting data already safe. Modern loss detection such as RACK uses acknowledgement timing rather than counting duplicates, handling reordering more gracefully.
+
+## CUBIC: scaling AIMD for fast, long paths
+
+Classic AIMD has a scaling problem. On a path with a large bandwidth-delay product, such as a gigabit link with a hundred-millisecond round trip, recovering from a halving at one segment per round trip takes a very long time, and one dropped packet, perhaps from random wireless corruption rather than congestion, causes a slow-to-heal throughput collapse.
+
+CUBIC, the Linux default for many years, makes window growth a cubic function of time since the last loss rather than a fixed increment per acknowledgement. After a loss, the window grows quickly as it approaches the previous maximum, slows near that remembered point to probe cautiously, then accelerates again if no loss occurs. Because growth depends on elapsed time rather than round trips, flows with different round-trip times grow at similar rates, and a Reno-friendly mode at small windows avoids starving classic flows. The result is far better utilisation of high-capacity paths, with loss still the primary signal.
+
+## BBR: modelling the path instead of reacting to loss
+
+BBR, developed at Google and now widely deployed, takes a fundamentally different approach. Instead of treating loss as the signal and probing until it happens, BBR tries to estimate two properties of the path directly: the bottleneck bandwidth and the minimum round-trip propagation delay. It tracks the delivery rate of acknowledgements to estimate bandwidth, using a maximum filter over recent measurements, and tracks the smallest observed round-trip time over a window of several seconds as the propagation delay estimate. Multiplying the two gives an estimate of the bandwidth-delay product, and BBR aims to keep roughly that much data in flight, no more.
+
+```text
+BBR in outline:
+  bottleneck bandwidth  = max delivery rate seen recently
+  propagation delay     = min round-trip time seen recently
+  inflight target       = bandwidth x delay   (the pipe size)
+  pacing rate           = gain x bottleneck bandwidth
+
+  Periodically probe with a higher gain to test for
+  more bandwidth, then a lower gain to drain queues.
+```
+
+Two mechanisms make this work in practice. The first is pacing: BBR spreads packets evenly over time at the estimated rate rather than releasing them in bursts when acknowledgements arrive. Pacing alone dramatically reduces queue spikes and is now considered good practice for almost any sender. The second is periodic probing. Most of the time BBR sends at about the estimated rate; briefly it raises its pacing gain to test whether more bandwidth is available, and briefly it lowers the gain to let any queue it created drain away. If the higher rate produces a higher delivery rate, the estimate rises; if not, the estimate stands.
+
+Because BBR does not need to fill queues to discover capacity, it typically achieves high throughput with far lower latency than loss-based algorithms, and it tolerates random loss without collapsing, which helps on wireless links. Its weaknesses are real too: delivery-rate estimates can be fooled by acknowledgement compression, interaction with queue-filling loss-based flows can be unfair in either direction depending on buffer sizes, and early versions could be overly aggressive with shallow buffers, which later versions addressed with limited responsiveness to loss and explicit marks.
+
+| Algorithm | Primary signal | Window growth | Queue behaviour | Typical strength |
+| --- | --- | --- | --- | --- |
+| Reno | Packet loss | One segment per round trip | Fills queue until loss | Simple, fair among similar flows |
+| CUBIC | Packet loss | Cubic function of time | Fills queue until loss | Fast recovery on long, fast paths |
+| BBR | Delivery rate and delay | Model-based inflight target | Aims to keep queues near empty | High throughput with low latency |
+
+## Bufferbloat and explicit congestion notification
+
+For years, router and modem buffers grew because memory was cheap, on the theory that bigger buffers meant fewer drops. The unintended consequence was bufferbloat: queues so large that a loss-based sender could park seconds of data in them, so interactive traffic sharing the link experienced enormous latency even though throughput looked fine. A video call stuttering while a file download saturates the uplink is the classic symptom. Bufferbloat exposed a flaw in the loss-only worldview: by the time loss signals congestion, delay has already become terrible.
+
+Two families of solutions emerged. Active queue management, such as CoDel and fair queueing variants, runs in the router, measuring how long packets spend queued and dropping or marking early when standing queues form. Explicit congestion notification, or ECN, changes the signal itself: a router marks a packet instead of dropping it, the receiver echoes the mark, and the sender reduces its window without losing data. ECN needs support at both endpoints and in the network, but deployment is growing, and newer scalable controls respond to marks proportionally, keeping queues extremely short while still utilising the link.
+
+<Callout title="Loss is a late signal" tone="orange">
+A dropped packet tells the sender the queue was already full. Delay tells the sender the queue is building. Modern designs, from BBR to ECN-based controls and active queue management, all try to act on the earlier signal instead of waiting for the later one.
+</Callout>
+
+## Fairness, pacing, and coexistence
+
+The Internet is a commons, and an algorithm that grabs more than its share will either be copied by everyone, destroying the advantage, or provoke filtering and rate limiting. Fairness is a design requirement, not a courtesy, and it is subtle: flows with very different round-trip times, applications opening many parallel connections, and loss-based versus delay-based flows sharing a deep buffer are all different problems with no single agreed answer.
+
+Pacing helps almost every algorithm: spreading transmissions smoothly at the estimated rate, instead of releasing bursts when acknowledgements arrive bunched together, reduces self-inflicted loss, lowers queueing delay, and makes measurements cleaner. Many modern stacks therefore pace by default.
+
+## A note on QUIC
+
+QUIC, the transport beneath HTTP/3, implements congestion control in user space above UDP and deliberately reuses familiar CUBIC-style and BBR-style controllers. Its advantages are in the machinery around the algorithm: richer acknowledgement information, faster loss detection without head-of-line blocking between streams, and quick updates because the code ships with the application. The core question is unchanged: how much data should be in flight, and what evidence should change that answer.
+
+## Key takeaways
+
+- Congestion control discovers unknown, changing path capacity from indirect signals: acknowledgements, delay, loss, and explicit marks.
+- The congestion window limits unacknowledged data in flight, and the bandwidth-delay product defines how much data fills the pipe exactly.
+- Slow start doubles the window roughly every round trip, reaching full speed quickly but risking overshoot before feedback returns.
+- AIMD adds about one segment per round trip and halves on loss, producing a sawtooth whose cycles drive competing flows toward fairness.
+- Fast retransmit uses duplicate acknowledgements to repair loss quickly, and fast recovery avoids collapsing the window when the path still works.
+- CUBIC grows the window as a cubic function of time, recovering quickly on fast, long paths where classic AIMD would crawl.
+- BBR estimates bottleneck bandwidth and propagation delay, paces packets at that rate, and keeps queues short instead of probing until loss.
+- Bufferbloat, active queue management, ECN, and pacing all address the same lesson: acting on delay early beats waiting for loss.
+
+<ToolLinks tools={[{name:'Internet Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure the throughput and latency your connection actually delivers'}, {name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Check whether a host and port respond and how quickly'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Look up the address and location details of an IP'}, {name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'Inspect the DNS records behind a hostname'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert between bits, bytes, and larger data units'}]} />

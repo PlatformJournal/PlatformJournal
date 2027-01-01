@@ -1,0 +1,101 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Before a large language model can read a single word, your text must be chopped into tokens and each token replaced by an integer. That chopping is done by the tokenizer, a component that rarely gets attention compared with the model itself, yet it shapes everything downstream: how much text fits in a context window, how much an API call costs, which languages are cheap or expensive to process, why models stumble over arithmetic and spelling, and even which strings the model can represent at all. Tokenizers are not a preprocessing detail. They are the interface between human writing systems, with all their irregularity, and the fixed-size vocabulary of integer IDs that a neural network can embed.
+
+## Why not characters, and why not words?
+
+The two obvious tokenization schemes both fail. Character-level tokenization gives a tiny vocabulary and can represent anything, but sequences become very long: a page of text is thousands of characters, attention cost grows with sequence length, and the model must spend capacity learning to assemble characters into words before it can reason about meaning. Word-level tokenization gives short sequences and meaningful units, but the vocabulary explodes. English alone has hundreds of thousands of word forms once names, technical terms, misspellings, and inflections are counted, and any word outside the vocabulary becomes an unknown token, destroying information. Rare words would each need their own embedding trained on almost no data. Subword tokenization is the compromise that won: common words are single tokens, rare words are split into familiar pieces, and in the limit any text can be represented as characters or bytes. The vocabulary stays in the tens or hundreds of thousands, sequences stay reasonably short, and there are no unknown words, only longer encodings for unusual text.
+
+## Byte Pair Encoding: learning merges from data
+
+Byte Pair Encoding, or BPE, is the algorithm behind GPT-style tokenizers. It was originally a compression technique from the 1990s, adapted for neural machine translation and then adopted widely. Training starts with a base vocabulary, typically the individual characters or bytes present in a large training corpus. The algorithm then repeatedly finds the most frequent adjacent pair of tokens in the corpus and merges it into a new token, adding it to the vocabulary and rewriting the corpus with the merged token. Each merge is recorded in order. Training stops when the vocabulary reaches its target size, for example 50,000 or 100,000 merges. Encoding new text applies the learned merges in the same priority order, greedily combining pairs until no applicable merge remains. The result is data-driven: frequent letter combinations become tokens first, then frequent syllables and word pieces, and eventually whole common words. In English BPE vocabularies, tokens like " the", "ing", and "tion" typically exist, with the leading space often attached to the following word, which is why token boundaries frequently sit just before a word rather than after it.
+
+```python
+from collections import Counter
+
+def train_bpe(corpus, num_merges):
+    # corpus: list of words, each a tuple of symbols, end marked
+    vocab = Counter(tuple(list(word) + ["</w>"]) for word in corpus)
+    merges = []
+    for _ in range(num_merges):
+        pairs = Counter()
+        for word, freq in vocab.items():
+            for a, b in zip(word, word[1:]):
+                pairs[(a, b)] += freq
+        if not pairs:
+            break
+        best = max(pairs, key=pairs.get)
+        merges.append(best)
+        new_vocab = Counter()
+        for word, freq in vocab.items():
+            merged, i = [], 0
+            while i < len(word):
+                if i < len(word) - 1 and (word[i], word[i + 1]) == best:
+                    merged.append(word[i] + word[i + 1])
+                    i += 2
+                else:
+                    merged.append(word[i])
+                    i += 1
+            new_vocab[tuple(merged)] += freq
+        vocab = new_vocab
+    return merges
+```
+
+Real implementations are far more optimised, operating over byte sequences with pre-tokenization that first splits text by a regular expression into chunks of letters, numbers, punctuation, and whitespace so merges never cross certain boundaries. That pre-tokenization step is invisible but consequential: it is why numbers are often split into groups of one to three digits, why contractions may separate, and why a token rarely spans a newline plus a word in some vocabularies while doing so freely in others.
+
+<Callout title="The one-sentence summary">
+A tokenizer learns, from data, a vocabulary of subword pieces and rules for splitting text into them, trading vocabulary size against sequence length, and every strength and quirk of that split is inherited by the model.
+</Callout>
+
+## WordPiece and SentencePiece
+
+WordPiece, used by BERT and its descendants, looks similar to BPE but chooses merges by a different criterion. Instead of picking the most frequent pair, it picks the pair whose merger most increases the likelihood of the training data under a unigram language model, roughly the pair that occurs together much more often than chance given the individual frequencies. Encoding is greedy longest-match-first: at each position it takes the longest vocabulary piece that matches, marking continuation pieces with a prefix such as ##. SentencePiece is both an algorithm family and a popular library, used by many multilingual models. Its key idea is to treat the input as a raw stream of Unicode characters, including spaces, which it represents with a visible marker, so no language-specific pre-tokenization is needed. That matters for languages without spaces, such as Chinese, Japanese, and Thai, and for text where spacing is inconsistent. SentencePiece supports both a BPE mode and a unigram mode. The unigram algorithm starts with a large candidate vocabulary and repeatedly prunes the pieces whose removal least hurts the overall likelihood of the corpus, modelling tokenization probabilistically so a string can have several possible segmentations with different scores.
+
+| Algorithm | Merge or prune criterion | Encoding | Notable users |
+| --- | --- | --- | --- |
+| BPE | Most frequent adjacent pair | Apply merges in learned order | GPT family, many open models |
+| WordPiece | Pair maximising likelihood gain | Greedy longest match | BERT family |
+| Unigram | Prune pieces with least likelihood loss | Highest-probability segmentation | SentencePiece, T5, XLNet |
+| Byte-level BPE | BPE over 256 byte values | Merges over bytes, never unknown | GPT-2 onward, Llama variants |
+
+## Byte-level BPE and the end of unknown tokens
+
+Early character-level subword systems still had an unknown-token problem for scripts or symbols absent from training. Byte-level BPE eliminates it by starting from the 256 possible byte values instead of characters. Any text, in any language, with any emoji or control character, encodes to UTF-8 bytes, and those bytes are always in the base vocabulary. Merges then build up common byte sequences, which correspond to common characters and words in frequent languages. The guarantee is total coverage with no unknowns, at the price that rare scripts may be encoded as many individual bytes, because merges were spent where the training data was. A single character in a low-resource language can cost three or four tokens, one per UTF-8 byte or worse, while an entire common English word costs one. Coverage and efficiency are different things, and byte-level BPE guarantees only the first.
+
+## Vocabulary size: the central trade-off
+
+Vocabulary size is a genuine engineering trade-off, not a case of bigger always being better. A larger vocabulary means shorter sequences for the same text, which reduces attention compute and lets more content fit in a context window. But every vocabulary entry needs an embedding vector on input and a row in the output projection, so at a hidden size of several thousand, moving from 32,000 to 256,000 tokens adds billions of parameters that must be stored, loaded, and multiplied at every generated token. Large vocabularies also mean the rarest tokens are seen very seldom in training, so their embeddings are poorly trained, a problem sometimes visible as strange behaviour around rare tokens. A smaller vocabulary gives longer sequences and higher compute per document but denser training per token. Modern frontier models tend toward large vocabularies, around 100,000 to 256,000, partly to serve many languages and code efficiently, while smaller models often stay near 32,000 to 64,000. The right choice depends on the language mix, the context length, and where the compute budget is spent.
+
+<Callout title="Tokens are the unit of cost" tone="orange">
+Context windows, API pricing, rate limits, and latency are all measured in tokens, not words or characters. The same document can cost several times more in one language or format than another purely because of how the tokenizer splits it.
+</Callout>
+
+## How tokenization leaks into model behaviour
+
+Several famous LLM weaknesses are tokenizer artefacts. Arithmetic suffers because numbers are split inconsistently: depending on the vocabulary and pre-tokenization, 12345 might be one token, or 123 and 45, or individual digits, and the grouping changes with magnitude and neighbouring characters, so the model sees no stable place-value structure. Digit-by-digit tokenization generally helps arithmetic, which is why some newer tokenizers force it. Spelling and letter-counting tasks, such as asking how many times a letter appears in a word, are hard because the model receives token IDs, not letters; the internal spelling of a common word token is something it must memorise rather than observe. Reversing a string, applying ciphers, or manipulating characters all fight the same abstraction. Case and whitespace quirks follow too: a word at the start of a sentence, after a space, and in uppercase may be three unrelated tokens, and trailing spaces can change tokenization in ways that affect completion quality. None of this means the model is unintelligent; it means it perceives text through a lossy, frequency-shaped lens.
+
+## Multilingual and code efficiency
+
+Tokenizers trained mostly on English encode English efficiently and other languages wastefully. A sentence in a language with a different script, or one under-represented in training, may need two to five times as many tokens as its English translation, a disparity sometimes called the token tax. The consequences are practical: higher API cost, less fits in the context window, slower generation, and often worse quality because the model has less effective context and the rare tokens are less well trained. Multilingual tokenizers fight this by balancing training data across languages and using larger vocabularies, but the tension with English efficiency and embedding size never fully disappears. Code has its own profile: indentation, repeated keywords, and common identifiers tokenize well in code-aware vocabularies, while unusual variable names split into pieces. Tokenizers that include tokens for common indentation runs and operators measurably improve code throughput, and they illustrate a general principle: the tokenizer should be trained on a mix resembling what the model will actually read.
+
+## Special tokens and the chat format
+
+Beyond text pieces, vocabularies reserve special tokens that never arise from ordinary text: beginning and end of sequence markers, padding, and in chat models, role markers for system, user, and assistant turns, plus tool-call and end-of-turn signals. These tokens are how a flat token stream encodes structure. They are also a security surface. If user input is allowed to contain the literal text of a special token and the system encodes it as the special token rather than as ordinary pieces, a user can forge turn boundaries or fake system messages, an injection attack at the tokenizer layer. Correct implementations encode untrusted text with special tokens disabled and insert structural tokens only from trusted code. Relatedly, the exact tokenization of a prompt, including whether a beginning-of-sequence token is added, affects model behaviour, and mismatches between training format and serving format are a common source of silent quality loss.
+
+## Choosing and evaluating a tokenizer
+
+Evaluating a tokenizer means measuring fertility, the average tokens per word or per character, on representative text in each language and domain you care about, checking coverage and unknown rates, and testing round-trip fidelity: decoding the encoding of arbitrary text must reproduce it exactly, including whitespace, unusual Unicode, and invalid-looking sequences handled as bytes. Compression alone is not the goal, because a tokenizer that compresses English brilliantly while fragmenting your users' language is a bad product choice. Practitioners also inspect how numbers, dates, URLs, and identifiers split, since those splits affect downstream tasks, and they verify that special tokens cannot be smuggled through user input. When fine-tuning or continuing training, keeping the original tokenizer is usually wise, because the model's embeddings are married to it; changing tokenizers means retraining embeddings and is a research project, not a configuration change. The tokenizer is best treated as part of the model architecture, versioned and tested with the same care.
+
+## Key takeaways
+
+- Subword tokenization balances vocabulary size against sequence length, avoiding both the long sequences of characters and the unknown words of word-level vocabularies.
+- BPE repeatedly merges the most frequent adjacent pair; WordPiece merges by likelihood gain; unigram models prune a large vocabulary by likelihood loss.
+- Byte-level BPE starts from 256 byte values, guaranteeing no unknown tokens for any text, though rare scripts may encode very inefficiently.
+- Larger vocabularies shorten sequences but cost embedding parameters and leave rare tokens under-trained; smaller ones do the reverse.
+- Arithmetic, spelling, and character manipulation weaknesses often trace back to how numbers and words are split into tokens.
+- Languages under-represented in tokenizer training pay a token tax in cost, context, and quality; code benefits from code-aware training mixes.
+- Special tokens encode chat structure and must never be producible from untrusted user text, or turn boundaries can be forged.
+- Evaluate tokenizers by fertility per language, round-trip fidelity, and splits of numbers and identifiers, not by English compression alone.
+
+<ToolLinks tools={[{name:'Keyword Density Checker',url:'https://meridianparagon.com/keyword-density-checker',note:'Analyse word frequency, the raw material tokenizers learn from'}, {name:'Text Summarizer',url:'https://meridianparagon.com/text-summarizer',note:'Shorten text to fit token and context limits'}, {name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'Compare texts and spot whitespace or casing differences'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format JSON prompts and tokenizer configuration files'}, {name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode text to bytes and inspect byte-level representations'}]} />

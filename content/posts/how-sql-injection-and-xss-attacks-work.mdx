@@ -1,0 +1,117 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+SQL injection and cross-site scripting share one root cause: a program builds a structured language by gluing trusted instructions to untrusted data, and the parser cannot tell which parts were meant as instructions and which as mere values. In SQL injection the parser is a database engine; in cross-site scripting, or XSS, it is a browser parsing HTML and JavaScript. The payloads and consequences differ, but the mistake is identical, and so is the shape of the correct defence: never let data become code. This article explains both attacks at the level of mechanism, why naive fixes fail, and what layered defences look like, in a defensive framing aimed at eliminating these flaws from your own systems.
+
+## The injection principle: code and data in one channel
+
+Every injection vulnerability begins with string concatenation. A developer needs a query, a page, a shell command, or a template, and builds it by interpolating values that ultimately come from a user, a file, a header, or another system. The resulting string is handed to an interpreter. That interpreter sees one flat sequence of characters. It has no memory of which substrings the developer wrote and which substrings arrived from outside. If an attacker-controlled value contains characters that are meaningful in the target language, such as a quote, a comment marker, or an angle bracket, the interpreter will happily treat those characters as structure rather than as content.
+
+This is sometimes described as a failure to separate code from data, and it is worth pausing on why the separation matters so much. Code is what the developer intends the system to do. Data is what the system should operate on. When the two travel in the same channel without unambiguous marking, anyone who controls the data can rewrite the code. The fix, in every injection context, is to restore the separation: either send code and data through different channels, as parameterised queries do, or encode the data so thoroughly for its destination context that no character in it can be interpreted as structure, as proper output encoding does for HTML.
+
+<Callout title="The one-sentence summary">
+Injection happens when untrusted data is concatenated into a structured language and the interpreter mistakes data for instructions; the cure is to keep code and data separate, through parameters for queries and context-aware encoding for output.
+</Callout>
+
+## How SQL injection works
+
+Consider a login check built by concatenation, the classic textbook example. The application takes a username and password from a form and assembles a query as a single string. Under normal input the query asks the database for a row matching both values. But because the values are spliced directly into the SQL text, a value containing a quote character can terminate the string literal early, and whatever follows is parsed as SQL syntax rather than as part of the value. From there, an attacker can append logical conditions that are always true, comment out the remainder of the query, or, in more elaborate cases, use a UNION to graft the results of a second, attacker-chosen query onto the first one, reading tables the application never intended to expose.
+
+```sql
+-- Vulnerable construction (conceptual): values spliced into SQL text
+SELECT id, role FROM users
+WHERE username = '<user input>' AND password = '<user input>';
+
+-- Safe construction: structure fixed, values sent separately
+SELECT id, role FROM users
+WHERE username = ? AND password_hash = ?;
+```
+
+## Parameterised queries: the structural fix
+
+The correct defence against SQL injection is the parameterised query, also called a prepared statement. The application sends the SQL text with placeholders to the database first, and the values separately. The database parses the SQL structure before it ever sees the values, so a value can never change the shape of the query: a quote inside a parameter is just a character in a string, never a delimiter. This is not escaping, and it is not filtering. It is a protocol-level separation of code and data, which is exactly the separation whose absence caused the vulnerability.
+
+```python
+# Parameterised: the driver sends structure and values separately
+cursor.execute(
+    "SELECT id, role FROM users WHERE username = %s",
+    (username,),
+)
+
+# Still dangerous, even with an ORM, if you build raw strings
+cursor.execute(f"SELECT id, role FROM users WHERE username = '{username}'")
+```
+
+Modern frameworks and ORMs use parameterisation by default for ordinary value binding, which is why classic injection is less common in new code than it was twenty years ago. The remaining danger zones are the places where parameters cannot be used. Placeholders bind values, not identifiers: table names, column names, sort directions, and keywords cannot be passed as parameters in most database protocols. When an application lets users choose a sort column, the safe approach is an allowlist that maps a small set of permitted choices to fixed strings written by the developer, never the raw input itself. The same applies to dynamic fragments such as optional WHERE clauses: build them from fixed, developer-written pieces and bind every value as a parameter.
+
+| Defence | How it works | Verdict |
+| --- | --- | --- |
+| Parameterised queries | Structure parsed before values arrive | Primary defence, use everywhere |
+| Allowlist for identifiers | User picks from fixed developer-written options | Correct for columns, tables, sort order |
+| Escaping quotes manually | Tries to neutralise special characters | Fragile, encoding-dependent, avoid |
+| Blocking keywords | Rejects input containing words like UNION | Easily bypassed, breaks legitimate data |
+| Least-privilege DB account | Limits what a compromised query can do | Essential second layer, not a fix alone |
+
+## How cross-site scripting works
+
+XSS is the same mistake in the browser. A page is HTML, and HTML is a structured language with elements, attributes, and embedded script. When an application inserts user-controlled data into a page without encoding it for the context where it lands, an attacker can supply markup instead of text. The victim's browser, parsing the page, treats that markup as part of the page itself. Script injected this way runs with the page's origin, which means it can read what the page can read, perform actions as the logged-in user, and exfiltrate data to an attacker-controlled server. The trust boundary being crossed is the origin: the browser believes the script belongs to the site, because as far as the HTML parser is concerned, it does.
+
+<Callout title="Why the origin matters" tone="orange">
+Browsers isolate sites by origin, and script inherits the origin of the page it runs in. Injected script is not treated as foreign code; it is treated as the site's own code, with full access to the page and the user's session.
+</Callout>
+
+## The three flavours of XSS
+
+Stored XSS is the most severe variant. The payload is saved by the application, in a comment, a profile field, a product review, or a log viewer, and then served to every subsequent visitor who views that content. The attacker does not need to lure anyone to a special link; the application itself distributes the payload, and it persists until the stored content is removed. Anywhere user content is displayed to other users, stored XSS must be assumed possible until encoding is proven correct.
+
+Reflected XSS occurs when input from the current request is immediately echoed into the response, for example a search term reflected in a results page or an error message that repeats a parameter. The payload travels in a crafted URL, so exploitation requires tricking a victim into visiting the link, typically through phishing. That extra step makes reflected XSS somewhat less severe than stored, but the payload still executes in the site's origin in the victim's browser, and the link itself looks legitimate because it points to the real domain.
+
+DOM-based XSS never touches the server at all. Client-side JavaScript reads a value from the URL, a fragment, or another source and writes it into the page using a dangerous sink such as innerHTML. The server may have encoded everything perfectly and the vulnerability still exists, because the unsafe insertion happens entirely in the browser. DOM XSS is a reminder that output handling is a client-side responsibility too, and that modern single-page applications must treat DOM sinks with the same discipline that server templates apply to HTML.
+
+| Variant | Where the payload lives | Who is affected | Primary fix |
+| --- | --- | --- | --- |
+| Stored | Database, served repeatedly | Every viewer of the content | Encode on output, sanitise rich text |
+| Reflected | Crafted URL, echoed in response | Victim who visits the link | Encode on output |
+| DOM-based | Client-side source to sink flow | Victim who visits the link | Safe DOM APIs, Trusted Types |
+
+## Output encoding and its contexts
+
+The primary defence against XSS is context-aware output encoding: transforming data so that characters meaningful in the destination context are rendered inert, while the visible text remains unchanged. In HTML body context, characters such as the less-than sign and ampersand are replaced with character references, so the browser displays them as text instead of parsing them as markup. The crucial word is context. The encoding that is safe in an HTML body is not sufficient inside an attribute, inside a script block, inside a URL, or inside CSS, because each context has different special characters and different ways to break out.
+
+```javascript
+// Dangerous DOM sink: input parsed as markup
+element.innerHTML = userInput;
+
+// Safe: input treated as text, never parsed
+element.textContent = userInput;
+```
+
+Modern templating frameworks such as React, Angular, and Vue encode interpolated values by default, which has eliminated whole categories of XSS from applications that stay within the framework's safe paths. The vulnerabilities that remain tend to cluster around the escape hatches: dangerouslySetInnerHTML, v-html, bypassSecurityTrustHtml, and their equivalents, plus hand-built HTML strings and direct DOM manipulation. A practical review rule follows from this: grep the codebase for the escape hatches and audit every occurrence, because each one is a place where a developer explicitly disabled the structural protection. Similarly, data placed into href attributes needs URL validation, since a javascript: URL is dangerous even when properly quoted, and data placed into script contexts should be passed as JSON with appropriate escaping rather than interpolated into code.
+
+## Sanitisation for rich text
+
+Sometimes applications genuinely need to accept HTML: blog posts, comments with formatting, email templates. Encoding everything would destroy the intended markup. The answer is sanitisation with a well-maintained library such as DOMPurify, which parses the HTML, keeps an allowlist of safe elements and attributes, and removes everything else, including event handlers and dangerous URLs. Sanitisation is a parser-based defence, not a regex-based one, and that distinction matters enormously. HTML is far too complex, with too many parsing quirks and mutation behaviours, for regular expressions to clean reliably. Hand-rolled tag strippers have a long history of bypasses, including mutation XSS, where content that looks safe to the sanitiser is reinterpreted into active markup by the browser's parser. Use a maintained sanitiser, keep it updated, configure the strictest allowlist your feature allows, and still encode plain-text fields rather than sanitising them, because encoding is simpler and stronger where markup is not needed.
+
+## Content Security Policy as a safety net
+
+A Content Security Policy, or CSP, is an HTTP response header that tells the browser which sources of script, style, images, and other resources are allowed on the page. A strict policy that disallows inline script and restricts script sources to the site's own origin means that even if an attacker manages to inject markup, the injected script will not execute. CSP is therefore a powerful second layer, but it is not a substitute for encoding: injected content can still deface pages, phish users, and exploit any policy weakness, and policies that allow unsafe-inline or broad wildcard sources provide little protection.
+
+```http
+Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-RANDOM_VALUE'; object-src 'none'; base-uri 'self'
+```
+
+## Defence in depth and secure habits
+
+No single layer should carry the whole burden, because every layer has failure modes. A mature application combines parameterised queries and allowlisted identifiers for data access, framework-default encoding with audited escape hatches for output, a maintained sanitiser for the few places rich text is required, a strict CSP with nonces, HttpOnly and Secure flags on session cookies so injected script cannot simply read them, and least-privilege accounts for both the database and the application. Each layer assumes the others might fail and limits the damage when they do.
+
+## Key takeaways
+
+- SQL injection and XSS share one root cause: untrusted data concatenated into a structured language is mistaken for instructions by the parser.
+- Parameterised queries separate SQL structure from values at the protocol level and are the primary defence against SQL injection.
+- Identifiers such as column names cannot be bound as parameters; map user choices through a fixed allowlist instead.
+- Stored, reflected, and DOM-based XSS differ in delivery, but all execute script in the victim's origin with the user's privileges.
+- Output encoding must match the destination context, HTML body, attribute, URL, script, or CSS, and should happen on output, not input.
+- Rich text requires a maintained parser-based sanitiser with a strict allowlist; regex tag stripping is reliably bypassable.
+- A strict nonce-based Content Security Policy and Trusted Types provide strong second layers when encoding fails.
+
+<ToolLinks tools={[{name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format and inspect SQL queries for readability'}, {name:'Password Strength Checker',url:'https://meridianparagon.com/password-strength-checker',note:'Check how strong a password really is'}, {name:'JWT Decoder',url:'https://meridianparagon.com/jwt-decoder',note:'Decode and inspect JSON Web Tokens'}, {name:'URL Encoder',url:'https://meridianparagon.com/url-encoder',note:'Percent-encode text safely for use in URLs'}, {name:'Bcrypt Generator',url:'https://meridianparagon.com/bcrypt-generator',note:'Hash passwords with bcrypt for safe storage'}]} />

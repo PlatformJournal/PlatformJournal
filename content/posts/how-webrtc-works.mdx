@@ -1,0 +1,107 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+WebRTC lets two browsers hold a live audio and video conversation, exchange arbitrary data, and share a screen without installing a plugin or routing media through a central server by default. That apparent simplicity hides an elaborate stack: devices must be captured, two peers behind home routers must find a path to each other, media must be encrypted, codecs must adapt to a network whose capacity changes every second, and all of this must begin within a few seconds of a click. WebRTC is not a single protocol but a constellation of standards from the W3C and the IETF, glued together by a JavaScript API. Understanding its layers explains both why calls usually just work and why the failures, when they happen, are so specific: a black screen, one-way audio, or a connection that works on Wi-Fi but dies on a corporate network.
+
+## The API surface: media, peers, and data
+
+Three objects dominate the programming model. `navigator.mediaDevices.getUserMedia()` requests access to a camera and microphone and returns a `MediaStream` made of `MediaStreamTrack` objects, one per source. The call takes constraints, such as a preferred resolution, frame rate, echo cancellation, noise suppression, and automatic gain control, and the browser mediates permission, shows its own prompt, and may substitute a lower resolution than requested. `getDisplayMedia()` does the same for screen capture, with the browser, not the page, choosing what is shared. Tracks can be muted, stopped, replaced, or cloned, and a track ending, for example when a user unplugs a headset or revokes permission, is an event the application must handle rather than an exception it can prevent.
+
+`RTCPeerConnection` is the engine. An application adds tracks to it, creates data channels on it, exchanges signaling messages about it, and then the object takes over connectivity, encryption, and media transport. `RTCDataChannel` provides a bidirectional message channel over the same connection, useful for chat, file transfer, game state, and remote control. The striking design decision is what the API omits: there is no signaling standard. WebRTC defines how peers describe themselves and how they connect, but not how those descriptions travel between them. Applications carry them over WebSocket, HTTPS, or any channel they already have, which is why two WebRTC implementations still need a rendezvous service even though the media itself can be peer to peer.
+
+<Callout title="The one-sentence summary">
+WebRTC captures media with getUserMedia, describes each peer with SDP, finds a network path with ICE using STUN and TURN, encrypts media with DTLS-SRTP and data with SCTP, and adapts codecs and bitrate continuously to the network it finds.
+</Callout>
+
+## Signaling and SDP: the offer and answer
+
+Before any packet flows directly between peers, they exchange session descriptions written in SDP, the Session Description Protocol. One side calls `createOffer()`, sets the result as its local description, and sends it through the signaling channel. The other side sets it as its remote description, calls `createAnswer()`, and sends the answer back. This offer and answer exchange negotiates far more than an address. An SDP body lists media sections, one per track or data channel, each with the codecs the sender supports and their payload type numbers, RTP header extensions, feedback mechanisms such as NACK and REMB or transport-wide congestion control, ICE credentials, and the fingerprint of the DTLS certificate that will authenticate the encrypted connection.
+
+```text
+v=0
+o=- 4611731400430051336 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=audio 9 UDP/TLS/RTP/SAVPF 111 63
+a=rtpmap:111 opus/48000/2
+a=ice-ufrag:4aF3
+a=ice-pwd:asd88fgpdd777uzjYhagZg
+a=fingerprint:sha-256 75:74:5A:A6:...
+a=setup:actpass
+m=video 9 UDP/TLS/RTP/SAVPF 96 97 102
+a=rtpmap:96 VP8/90000
+a=rtpmap:102 H264/90000
+```
+
+Two details in that sketch matter. First, BUNDLE multiplexes audio, video, and data over a single transport, meaning one ICE negotiation and one DTLS handshake serve everything, which simplifies NAT traversal and reduces ports. Second, the fingerprint binds the signaling channel to the media channel: the certificate presented during the DTLS handshake must hash to the value in the SDP, so an attacker who can observe media packets but not tamper with signaling cannot impersonate a peer. Renegotiation repeats the offer and answer dance whenever tracks are added or removed, and modern implementations support perfect negotiation, a pattern where one peer is polite and rolls back its own offer on a collision, avoiding the glare problem when both sides offer simultaneously.
+
+## ICE, STUN, and TURN: finding a path through NAT
+
+Most endpoints sit behind network address translation, so neither peer knows a public address at which it can simply be reached. ICE, Interactive Connectivity Establishment, solves this by gathering candidate addresses of several types and testing pairs of them with STUN binding requests until one pair works. A host candidate is a local interface address, useful on the same LAN. A server-reflexive candidate is the public address and port a STUN server observes when the endpoint asks, revealing how its NAT maps it. A relay candidate is an address on a TURN server that forwards traffic, guaranteeing connectivity at the cost of bandwidth and latency. Candidates trickle to the remote peer through signaling as they are discovered, rather than waiting for gathering to finish, which shaves noticeable time off call setup.
+
+| Candidate type | Source | When it works | Cost |
+| --- | --- | --- | --- |
+| Host | Local interface | Same LAN, or no NAT | None, lowest latency |
+| Server reflexive | STUN server observation | Most home NATs | Negligible |
+| Peer reflexive | Learned from incoming checks | Some NAT combinations | Negligible |
+| Relay | TURN server allocation | Symmetric NAT, strict firewalls | Server bandwidth, added latency |
+
+Candidate pairs are prioritized, typically preferring host, then reflexive, then relay, and connectivity checks run in both directions so that outbound packets create the NAT mappings that let replies in. The pair that succeeds and is nominated becomes the path for all bundled media. Consent freshness then keeps the path honest: periodic STUN checks confirm the remote peer still wants the traffic, and if they stop being answered, the connection is declared disconnected or failed, which applications can sometimes repair with an ICE restart that regathers candidates without dropping the call state.
+
+## Why NAT traversal fails
+
+Failure modes follow from NAT behavior. With endpoint-independent mapping, often called cone NAT, the same internal socket always maps to the same public port, so a reflexive candidate learned from STUN is valid for the peer too, and direct connection succeeds. With symmetric NAT, each destination gets a different public port, so the address STUN saw is useless to the peer, and direct checks fail unless port prediction happens to work. Carrier-grade NAT, common on mobile networks and increasingly on fixed broadband, stacks another translation layer, and some enterprise firewalls block UDP entirely or allow only ports 80 and 443. The universal fallback is TURN over TLS on port 443, which looks like ordinary HTTPS traffic to a firewall, but relaying every call is expensive, so production systems treat TURN as insurance: necessary for perhaps ten to twenty percent of sessions, wasteful for the rest. One-way media usually means checks succeeded in one direction but return traffic is filtered, while a connection stuck in checking often means candidates were never exchanged because signaling dropped them.
+
+<Callout title="TURN is insurance, not the plan" tone="orange">
+A working STUN setup connects most home users directly and for free. TURN exists for symmetric NAT and UDP-blocking firewalls. If every call is relayed, something is misconfigured; if no call can be relayed, some users will simply never connect.
+</Callout>
+
+## Encryption: DTLS, SRTP, and SCTP data channels
+
+Once ICE nominates a pair, a DTLS handshake runs over it. DTLS is TLS adapted for datagrams, and it authenticates the peer certificate against the SDP fingerprint, then derives keys that protect media as SRTP and SRTCP, the secure variants of RTP and its control protocol. Every audio and video packet is encrypted and authenticated, and replay protection rejects duplicated packets. There is no unencrypted mode in WebRTC; even a call between two tabs on the same machine is encrypted, which is why Wireshark captures of WebRTC show only opaque UDP.
+
+Data channels ride a different stack on the same transport: SCTP over DTLS. SCTP provides message-oriented delivery with configurable reliability and ordering per channel. A channel can be fully reliable and ordered, like TCP, or partially reliable with a maximum retransmission count or lifetime, and unordered, which suits game state where a stale update is worthless. Streams are multiplexed inside one association, so a large file transfer need not block chat on another channel, although the shared congestion window still couples them, and applications must respect message size limits and bufferedAmount backpressure by chunking large payloads.
+
+## Codecs: Opus, VP8, VP9, AV1, and H.264
+
+Audio is effectively settled. Opus is mandatory to implement, covers narrowband speech through fullband stereo music, adapts its bitrate from about six to five hundred ten kilobits per second, and includes in-band forward error correction that can reconstruct a lost packet from the next one. Video is a negotiation among VP8, VP9, AV1, and H.264, with support varying by browser and hardware. VP8 is the baseline every implementation must decode. VP9 and AV1 compress substantially better, AV1 often saving thirty percent or more over VP8 at the same quality, but encoding AV1 in real time is computationally expensive and hardware support is still spreading. H.264 benefits from ubiquitous hardware encode and decode, which matters for battery life, but licensing and profile fragmentation complicate it.
+
+| Codec | Type | Strength | Weakness |
+| --- | --- | --- | --- |
+| Opus | Audio | Adaptive, low delay, loss resilient | None significant for calls |
+| VP8 | Video | Universal, cheap to encode | Weakest compression |
+| VP9 | Video | Better compression, scalable coding | Heavier than VP8 |
+| AV1 | Video | Best compression, royalty free | Expensive real-time encode |
+| H.264 | Video | Hardware everywhere | Licensing, profile variance |
+
+Scalable video coding, supported in VP9 and AV1, lets an encoder produce layered streams, a base layer plus enhancement layers for resolution, frame rate, or quality. A forwarding server can then drop layers per receiver instead of transcoding, which leads directly to the architecture question.
+
+## Mesh, SFU, and MCU: scaling beyond two people
+
+A pure mesh, where every participant sends media directly to every other, works for two or three people and collapses after that, because uplink bandwidth and encoding load grow linearly with participants. An MCU, multipoint control unit, receives everyone, decodes, mixes or composes a single stream, and sends that out; it minimizes client bandwidth but costs enormous server CPU, adds latency, and forces one layout on everyone. The modern default is the SFU, selective forwarding unit, which receives each participant stream once and forwards selected copies to others without decoding. With simulcast, a sender encodes the same camera at several resolutions and bitrates simultaneously, and the SFU picks the layer each receiver can handle: full resolution for the active speaker tile, a thumbnail layer for the gallery. SVC achieves the same with one layered encode. SFUs also terminate congestion control per leg, so a receiver on a weak connection degrades only its own view.
+
+```text
+Mesh (4 people):  each client uploads 3 copies, downloads 3
+SFU  (4 people):  each client uploads 1 simulcast set,
+                  SFU forwards chosen layers to the other 3
+MCU  (4 people):  each client uploads 1, downloads 1 composite,
+                  server decodes and re-encodes everything
+```
+
+## Congestion control and adaptation
+
+Real-time media cannot retransmit its way out of trouble the way TCP does; a packet that arrives after its playout moment is useless. WebRTC therefore estimates available bandwidth continuously and adapts. Google Congestion Control, GCC, combines a delay-based estimator watching packet arrival timing for queuing delay growth with a loss-based estimator, and transport-wide congestion control feedback lets the sender compute pacing and bitrate centrally. The encoder responds by lowering bitrate, then resolution and frame rate, while the jitter buffer at the receiver absorbs arrival variation and trades a little delay for smoothness. Packet loss is fought with NACK retransmission when round-trip time is short, forward error correction, and Opus in-band FEC for audio. Frozen video, robotic audio, and rising delay map to starved layers, jitter buffer underruns, and bottleneck queues respectively.
+
+## Key takeaways
+
+- WebRTC is a stack, not a protocol: getUserMedia captures, SDP negotiates, ICE connects, DTLS encrypts, and RTP carries media.
+- Signaling is deliberately unspecified, so every application needs its own channel to exchange offers, answers, and ICE candidates.
+- ICE tries host, server-reflexive, and relay candidate pairs; STUN reveals the NAT mapping and TURN relays when direct paths fail.
+- Symmetric NAT, carrier-grade NAT, and UDP-blocking firewalls are the classic traversal failures, with TURN over TLS on port 443 as the fallback.
+- Media is always encrypted with DTLS-SRTP, authenticated by the certificate fingerprint carried in SDP.
+- Data channels use SCTP over DTLS with per-channel reliability and ordering, from TCP-like delivery to unordered, loss-tolerant messages.
+- Opus owns audio; VP8 is the video baseline, VP9 and AV1 compress better with scalable layers, and H.264 offers hardware support.
+- Mesh suits two people, MCUs mix at high server cost, and SFUs with simulcast or SVC are the scalable default, adapting per receiver through GCC congestion control.
+
+<ToolLinks tools={[{name:'Internet Speed Test',url:'https://meridianparagon.com/speed-test',note:'Check whether your connection can sustain a video call'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Look up details for an IP address seen in diagnostics'}, {name:'What Is My IP',url:'https://meridianparagon.com/what-is-my-ip',note:'See the public address your NAT presents to peers'}, {name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Test reachability when media ports seem blocked'}, {name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Exercise the signaling endpoints your app depends on'}]} />

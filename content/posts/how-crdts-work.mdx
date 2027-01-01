@@ -1,0 +1,96 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Imagine two people editing the same document on different continents, both offline on aeroplanes, both typing freely. When they land and reconnect, the document must merge into one coherent result without either person losing work and without a central server deciding whose version wins. That problem, concurrent updates to replicated data with no coordination, is exactly what conflict-free replicated data types, CRDTs, solve. A CRDT is a data type designed so that replicas can be updated independently, in any order, and still converge to the same state once they have exchanged updates. There are no locks, no consensus rounds, and no merge conflicts handed back to the user. The convergence is mathematical, guaranteed by the structure of the type itself. That guarantee powers collaborative editors, offline-first mobile apps, distributed databases, and multiplayer software, and understanding it clarifies when such systems are elegant and when they are the wrong tool.
+
+## The problem: convergence without coordination
+
+Traditional replicated systems often rely on coordination: a leader orders writes, replicas agree through consensus, and a disconnected replica simply cannot accept writes. That gives strong consistency but sacrifices availability during network partitions. The CAP theorem says a system cannot have both during a partition, and many applications would rather keep working and reconcile later. Reconciliation is the hard part. If two replicas both changed the same field, one change must win, be merged, or be flagged as a conflict. CRDTs take a different approach: design the data type so that merging is always possible and always produces the same answer regardless of order.
+
+The formal property is strong eventual consistency. Eventual consistency alone says replicas converge if updates stop. Strong eventual consistency adds that replicas which have received the same set of updates are in the same state immediately, without needing further synchronisation or conflict resolution. Achieving that requires the merge operation to be commutative, associative, and idempotent: order does not matter, grouping does not matter, and receiving the same update twice changes nothing. Those three algebraic properties are the whole trick. Everything else is engineering built on top of them.
+
+<Callout title="The one-sentence summary">
+A CRDT is a replicated data type whose merge operation is commutative, associative, and idempotent, so replicas updated independently in any order converge to identical state once they exchange updates, with no coordination or conflict resolution.
+</Callout>
+
+## Two families: state-based and operation-based
+
+CRDTs come in two broad families. State-based CRDTs, also called convergent replicated data types, replicate by sending the whole state, or a delta of it, to other replicas, which merge it into their own. The state must form a join-semilattice: merging takes the least upper bound of two states, and states only ever move upward in that ordering. Sending full state is simple and robust against message loss, duplication, and reordering, but it can be expensive for large states, so practical systems send delta states containing only recent changes.
+
+Operation-based CRDTs instead broadcast each update operation, such as increment or insert at position, and every replica applies operations in an order that respects causality. This is more bandwidth-efficient but demands more from the network layer: operations must be delivered exactly once, or be made idempotent, and causally related operations must arrive in order. In practice the boundary blurs, since delta-state CRDTs get most of the efficiency of operations with the robustness of state merging, and many libraries combine ideas from both families.
+
+| Aspect | State-based | Operation-based |
+| --- | --- | --- |
+| What is sent | Whole state or delta state | Individual update operations |
+| Merge requirement | Join-semilattice merge | Commutative operations |
+| Delivery assumptions | Loss, duplication, reordering tolerated | Causal, exactly-once delivery usually required |
+| Bandwidth | Higher for large states | Lower per update |
+| Typical use | Counters, sets, registers in databases | Collaborative editing, presence, chat |
+
+## Counters: the simplest CRDTs
+
+The grow-only counter, G-Counter, shows the pattern clearly. Each replica keeps a vector of counts, one slot per replica. A replica increments only its own slot. The value of the counter is the sum of all slots. Merging two states takes the element-wise maximum of the vectors, because a slot can only grow, so the larger value is the more recent knowledge. Maximum is commutative, associative, and idempotent, so convergence is guaranteed.
+
+```text
+Replica A state: [5, 2, 0]   (A counted 5, B counted 2, C counted 0)
+Replica B state: [3, 7, 1]
+Merge (element-wise max): [5, 7, 1]  -> total value 13
+```
+
+The PN-Counter extends this to decrements by keeping two G-Counters, one for increments and one for decrements, and subtracting. Notice what is given up: a PN-Counter cannot enforce a lower bound. If an application must never let a balance go negative, a plain counter CRDT cannot promise that under partition, because two replicas might each spend the same last unit. Invariants that span concurrent updates are the fundamental limit of coordination-free design, and we return to that point later.
+
+## Registers and the last-writer-wins trap
+
+A register holds a single value, such as a user profile name. The simplest CRDT register is last-writer-wins, LWW: every write carries a timestamp, and merging keeps the value with the greatest timestamp. It converges, but it silently discards concurrent writes, and its correctness depends on clocks. If one machine clock runs fast, its writes win for a long time, and a later real write from a correct clock can lose. Hybrid logical clocks, which combine physical time with a logical counter, reduce but do not eliminate the anomaly, and the semantic loss remains: two people renaming the same document concurrently still lose one rename.
+
+The multi-value register takes the opposite approach: it keeps all concurrent values and lets the application resolve them, much like vector clocks in distributed databases surface sibling versions. That is honest but pushes complexity upward. Choosing between them is a product decision disguised as a data structure decision. LWW suits data where losing a concurrent update is acceptable, such as a last-seen timestamp. It is a poor fit for data users care about, and its apparent simplicity has caused real data-loss bugs in production systems.
+
+## Sets: add-wins, remove-wins, and observed-remove
+
+Sets expose the subtlest design questions. A grow-only set, G-Set, allows only additions and merges by union. Allowing removal is harder: if one replica removes an element while another concurrently re-adds it, who wins? The observed-remove set, OR-Set, answers with add-wins semantics. Each addition is tagged with a unique identifier. A removal deletes only the tags the removing replica has observed. A concurrent addition carries a tag the remover never saw, so it survives. The element is present if at least one of its tags remains.
+
+```text
+Replica A: add("milk") with tag a1
+Replica B: receives a1, then remove("milk") deletes tag a1
+Replica A: concurrently add("milk") with tag a2
+Merge: tag a2 was never observed by B, so "milk" is present
+```
+
+Variants flip the semantics to remove-wins, and flag-like types, enable-wins and disable-wins, apply the same idea to booleans. The lesson generalises: a CRDT does not remove the need to decide what concurrent operations mean. It forces that decision into the type design, where it is made once, explicitly, instead of being improvised during every merge.
+
+## Sequence CRDTs and collaborative text
+
+The hardest and most famous CRDTs are sequences, the types behind collaborative text editing. Inserting a character requires a position that stays meaningful when other replicas insert concurrently at the same place. Replicated growable array, RGA, gives every inserted element a unique identifier and records which element it was inserted after. Elements form a linked structure ordered by those identifiers, with a deterministic tie-break rule for concurrent inserts after the same predecessor. Deletion marks a tombstone rather than removing the element, because other elements may reference it as their predecessor.
+
+Modern libraries refine this idea for performance and memory. Yjs, widely used in collaborative editors, implements a highly optimised sequence CRDT with efficient encoding and garbage collection of deleted content. Automerge provides a JSON-like document CRDT, combining maps, lists, text, and counters into one structure with a full change history. Both show how far the field has moved from theory: the hard problems are now encoding size, incremental synchronisation, and memory, not basic convergence. It is also worth noting the alternative, operational transformation, which Google Docs made famous. OT transforms operations against concurrent operations and typically needs a central server to order them. CRDTs need no central order, which suits peer-to-peer and offline-first designs, at the cost of metadata overhead.
+
+## Tombstones, garbage collection, and metadata growth
+
+CRDTs remember history, and history takes space. Deleted elements leave tombstones, OR-Set tags accumulate, and counter vectors grow with the number of replicas. Left unchecked, a long-lived document carries metadata proportional to every edit ever made, not to its current size. Garbage collection reclaims that space once it is safe: when every replica is known to have seen a deletion, the tombstone can be dropped. Establishing that knowledge requires tracking causal stability, often through version vectors exchanged between replicas, and it is genuinely difficult in open systems where replicas join, leave, and disappear. Practical systems compromise with compaction heuristics, epoch-based cleanup, and assumptions about membership. Any serious CRDT deployment must budget for this metadata and its cleanup, because it is the cost side of the convergence guarantee.
+
+<Callout title="Convergence is not correctness" tone="orange">
+A CRDT guarantees replicas agree, not that the agreed state satisfies your business rules. Two replicas can each sell the last item in stock and converge perfectly on an oversold inventory. Invariants under partition still need coordination, escrow techniques, or accepting and repairing violations.
+</Callout>
+
+## Causality, delivery, and synchronisation in practice
+
+Although merges tolerate reordering, applications still care about causality: a reply should not appear before the message it answers, and an edit should apply to the version its author saw. Vector clocks and dotted version vectors track causal history so replicas can tell what a peer is missing and send only the difference. Efficient synchronisation protocols exchange compact summaries, such as version vectors or Bloom-filter-like digests, then transfer missing updates. Libraries like Yjs and Automerge ship such protocols, including awareness channels for ephemeral state like cursors and presence, which deliberately sit outside the CRDT because they do not need convergence guarantees.
+
+Identity matters too. Unique tags and element identifiers typically combine a replica identifier with a counter, which requires replica identifiers to be unique and never reused. Random identifiers, such as UUIDs, work but cost bytes. These details sound mundane, yet they decide whether a system stays correct after a device is restored from backup or a replica identifier is accidentally cloned.
+
+## When not to use CRDTs
+
+CRDTs shine for collaborative editing, offline-first applications, shared counters and sets, presence, and multi-region data where availability beats strict consistency. They are the wrong tool when a global invariant must hold at all times, such as unique usernames, account balances that cannot go negative, or seat reservations. They are also unnecessary when a single server or a consensus group already orders all writes and partitions are rare; a plain database with transactions is simpler and easier to reason about. The decision rule is to ask what happens during a partition. If the application must keep accepting writes on both sides and can define sensible merge semantics, a CRDT fits. If it must refuse writes to protect an invariant, coordination is unavoidable and a CRDT only adds metadata overhead.
+
+## Key takeaways
+
+- CRDTs guarantee strong eventual consistency: replicas receiving the same updates reach the same state, with merge that is commutative, associative, and idempotent.
+- State-based CRDTs merge whole or delta states through a join-semilattice; operation-based CRDTs broadcast commutative operations and need causal delivery.
+- The G-Counter merges per-replica vectors by element-wise maximum, and the PN-Counter adds a second counter for decrements.
+- Last-writer-wins registers converge but silently discard concurrent writes and depend on clock quality; multi-value registers surface conflicts instead.
+- The OR-Set uses unique tags so removals delete only observed additions, giving add-wins semantics for concurrent add and remove.
+- Sequence CRDTs such as RGA, Yjs, and Automerge power collaborative text by giving elements stable identifiers and deterministic ordering.
+- Tombstones and metadata accumulate with edit history, so garbage collection based on causal stability is essential in long-lived systems.
+- CRDTs cannot enforce global invariants under partition; use them where availability and defined merge semantics matter more than strict consistency.
+
+<ToolLinks tools={[{name:'JSON Validator',url:'https://meridianparagon.com/json-validator',note:'Validate JSON documents and replicated state payloads'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare code versions before and after a merge'}, {name:'Text Diff',url:'https://meridianparagon.com/text-diff',note:'See exactly how two document versions differ'}, {name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Generate unique identifiers for replicas and elements'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Create test data for concurrent editing scenarios'}]} />

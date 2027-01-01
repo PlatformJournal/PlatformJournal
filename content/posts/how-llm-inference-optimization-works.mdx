@@ -1,0 +1,96 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Training a large language model happens once; inference happens for every user, every prompt, every token, forever. That asymmetry is why so much engineering goes into making generation fast and cheap: a model answering in ten seconds instead of two, or needing four graphics processors instead of one, changes what products are viable and what each request costs. Inference optimisation is a stack of techniques attacking different bottlenecks: forward-pass arithmetic, weight-reading memory traffic, the cache that remembers the conversation, and scheduling many users at once.
+
+## Two phases with opposite bottlenecks
+
+Generating text with a transformer happens in two distinct phases. In prefill, the model processes the entire prompt at once. Every prompt token attends to the tokens before it, and the computation is a large matrix multiplication problem: thousands of tokens flow through each layer together, which maps beautifully onto a graphics processor designed for dense parallel arithmetic. Prefill is typically compute-bound, meaning the hardware arithmetic units are the limiting factor and memory bandwidth is comparatively comfortable.
+
+Decode is the opposite. The model generates one token at a time, because each new token depends on all previous ones. For a single request, each decode step pushes a single token vector through the network, which means reading essentially all of the model weights from memory to perform a comparatively tiny amount of arithmetic. Decode for one user is therefore memory-bandwidth-bound: the speed limit is how fast weights can stream from high-bandwidth memory into the compute units, not how fast those units can multiply. This single fact explains most of inference engineering. Anything that reduces bytes read per token, shares weight reads across more tokens, or avoids steps entirely pays off directly in tokens per second.
+
+<Callout title="The one-sentence summary">
+Prefill is compute-bound and parallel; decode is memory-bound and sequential, so inference optimisation is mostly about reading fewer weight bytes per token, batching users to share those reads, and caching past work instead of recomputing it.
+</Callout>
+
+## The KV cache: remembering instead of recomputing
+
+Attention compares each new token against every previous token. Without caching, generating token one thousand would require recomputing keys and values for the previous nine hundred and ninety-nine tokens in every layer, making generation quadratic in a way no one can afford. The key-value cache, or KV cache, stores the key and value vectors computed for each token in each layer, so a decode step only computes attention for the new token against stored history.
+
+The cache is not free. With grouped-query attention, the number of key-value heads is smaller than the number of query heads, which is precisely why modern models use it: it shrinks the cache severalfold with little quality loss. As a rough example, a model with thirty-two layers, eight key-value heads, head dimension one hundred and twenty-eight, and two bytes per element needs about one hundred and thirty kilobytes per token, so an eight-thousand-token context occupies roughly a gigabyte for one request. Since memory must also hold the weights, the KV cache often limits how many requests can run at once.
+
+```text
+Rough KV cache size per token:
+  layers x kv_heads x head_dim x 2 (K and V) x bytes
+
+Example: 32 x 8 x 128 x 2 x 2 bytes = about 128 KB per token
+8,000 tokens of context            = about 1 GB for one request
+```
+
+## Continuous batching: sharing weight reads across users
+
+Because decode reads all the weights for each token regardless, processing several requests together is nearly free in arithmetic terms until compute becomes the bottleneck: the same weight bytes serve every request in the batch. Batching is therefore the main lever for throughput and cost per token. The naive version, static batching, groups requests and runs them in lockstep until the longest finishes, wasting capacity on requests that ended early and forcing new arrivals to wait for the whole batch.
+
+Continuous batching, or iteration-level scheduling, fixes this by deciding at every decode step: as soon as a request finishes, its slot goes to a waiting request, whose prefill joins the running batch. Utilisation stays high and new arrivals no longer wait for a batch boundary. Popularised by Orca and now standard in frameworks like vLLM and TensorRT-LLM, it is arguably the biggest reason modern servers achieve their throughput. The trade-off is complexity: heavy prefill work can stall decode for everyone, so schedulers sometimes chunk long prefills and interleave them with decoding.
+
+## PagedAttention and memory management
+
+Continuous batching creates a memory problem. Requests arrive and leave unpredictably, contexts grow token by token, and reserving a contiguous maximum-size buffer for every request wastes enormous space through internal fragmentation, because most requests never reach the maximum length. PagedAttention, introduced by the vLLM project, borrows the idea of virtual memory paging from operating systems. The KV cache is divided into fixed-size blocks, and each request holds a block table mapping its logical token positions to physical blocks scattered anywhere in memory. Blocks are allocated on demand as the sequence grows and freed the moment a request finishes.
+
+The benefits compound. Fragmentation drops to at most one partially filled block per request. Sharing becomes natural: requests with a common prefix, such as a shared system prompt, can point at the same physical blocks with copy-on-write semantics, storing and computing the prefix once, and beam search or parallel sampling share blocks for their common part. Better memory management means larger batches and higher throughput at the same latency, so paging-style cache management is now a baseline feature of serious serving systems.
+
+## Quantisation: fewer bytes per weight
+
+If decode speed is limited by reading weight bytes, storing weights in fewer bits is an obvious win. Quantisation represents weights, and sometimes activations and the KV cache too, with lower precision numbers. Moving from sixteen-bit floating point to eight-bit integers roughly halves the bytes read per token and can approach a twofold decode speedup when memory bandwidth is the limit. Four-bit weight quantisation roughly quarters the footprint, letting a model fit on smaller or fewer devices as well as run faster.
+
+The challenge is accuracy: naive rounding to four bits can badly damage quality, because a small fraction of outlier weights and activation channels carry disproportionate importance. Post-training methods such as GPTQ and AWQ address this without retraining. GPTQ quantises layer by layer, using calibration data to adjust remaining weights so layer outputs change as little as possible. AWQ protects a small set of salient weight channels, identified from activation magnitudes, by scaling them up before quantisation so their relative error shrinks. Both typically use four-bit weights with higher-precision activations, written W4A16, dequantising on the fly inside the kernel.
+
+| Technique | What it reduces | Main benefit | Main cost or risk |
+| --- | --- | --- | --- |
+| INT8 quantisation | Weight and activation bytes | Faster decode, smaller footprint | Outliers can hurt accuracy |
+| INT4 weights (GPTQ, AWQ) | Weight bytes to a quarter | Fits bigger models, faster decode | Calibration needed, some quality loss |
+| KV cache quantisation | Cache memory per token | Longer context, larger batches | Attention accuracy at long range |
+| Speculative decoding | Number of target-model steps | Lower latency at same quality | Draft model overhead, variable gain |
+| Flash attention | Attention memory traffic | Faster prefill, longer context | Kernel complexity, hardware specific |
+| Tensor parallelism | Per-device weight and compute | Runs models too big for one device | Communication overhead per layer |
+
+Quantising the KV cache to eight bits likewise roughly doubles the context or batch that fits in a memory budget, with usually modest quality impact that grows at very long contexts. As with all quantisation, evaluate on representative workloads rather than trusting perplexity alone.
+
+<Callout title="Bytes are the currency of decode" tone="orange">
+During decode, every token pays for reading the model weights. Halving the bytes per weight, sharing one read across a batch of users, or skipping steps entirely are all the same move in different clothing: fewer bytes moved per token produced.
+</Callout>
+
+## Speculative decoding: guessing ahead, verifying in bulk
+
+Decode is sequential, but verification is parallel. Checking whether a proposed sequence of tokens is correct can be done in one prefill-like pass, because all positions are known in advance. Speculative decoding exploits this asymmetry. A small, fast draft model proposes several tokens, and the large target model scores them all in a single forward pass. Tokens are accepted or rejected by a sampling rule designed so that the final output distribution is exactly the same as sampling from the target model alone. When the draft guesses well, several tokens are produced for the cost of one large-model step; when it guesses badly, the system falls back gracefully, having spent only the cheap draft computation.
+
+Gains depend on the acceptance rate: structured, formulaic output accepts often, open-ended creative text less so. Variants such as Medusa-style heads and EAGLE-style drafters predict future tokens from the target model itself or its hidden states to guess more accurately. Speculative decoding mainly improves individual latency rather than total throughput, and its advantage shrinks under heavy batching, when verification passes compete with other users. It spends spare compute to buy latency, exactly the right trade when the server is not saturated.
+
+## Flash attention: attention without the memory blow-up
+
+Standard attention materialises a score matrix whose size grows with the square of the sequence length, writing it to slow memory and reading it back for the softmax and the weighted sum. For long contexts this memory traffic, not arithmetic, dominates. Flash attention restructures the computation to work in tiles that fit in fast on-chip SRAM, computing the softmax incrementally with online rescaling so the full score matrix never exists in main memory. The result is mathematically identical attention, computed faster and with memory use linear rather than quadratic in sequence length.
+
+Flash attention matters most in prefill and long-context decode, where attention over a huge KV cache is a significant fraction of each step. The broader lesson generalises: on modern accelerators data movement costs more than arithmetic, so kernel fusion, tiling, and keeping intermediates on chip recur throughout high-performance inference stacks.
+
+## Tensor parallelism and serving across devices
+
+When a model does not fit on one device, or one device cannot meet latency targets, it is split across several. Tensor parallelism slices weight matrices across devices, so each computes part of every layer and partial results combine via all-reduce communication, typically twice per layer. Every device stays busy and reads fewer weight bytes, at the price of frequent synchronisation demanding fast interconnects such as NVLink. Pipeline parallelism instead assigns whole layers to different devices, needing far less communication but introducing pipeline bubbles unless micro-batching fills them. Real deployments combine strategies to match model size, interconnect speed, and the latency or throughput goal.
+
+## Measuring what matters: TTFT, TPOT, and throughput
+
+Optimisation claims are meaningless without the right metrics, and inference has a standard trio. Time to first token, or TTFT, measures how long a user waits before output starts; it is dominated by queueing and prefill, so it grows with prompt length and server load. Time per output token, or TPOT, measures the steady generation speed after the first token; it reflects decode performance under the current batch size. Throughput, usually tokens per second across all requests, measures total server output and drives cost per token.
+
+These metrics trade against each other: larger batches raise throughput but increase TPOT and can worsen TTFT through queueing, while speculative decoding helps only when spare capacity exists. Sensible serving starts from a service-level objective, such as maximum acceptable TTFT and TPOT at a given request rate, and tunes batch limits, scheduling, and precision to meet it at the lowest hardware cost. A lone tokens-per-second figure without batch size, context length, and latency percentiles says almost nothing.
+
+## Key takeaways
+
+- Inference splits into compute-bound prefill, which processes the prompt in parallel, and memory-bound decode, which generates one token at a time.
+- The KV cache stores past keys and values so each step only computes attention for the new token, but its size often limits batch size and context.
+- Continuous batching reschedules at every decode step, keeping the device busy and letting new requests join without waiting for a batch to finish.
+- PagedAttention manages the KV cache in blocks like virtual memory, cutting fragmentation and enabling prefix sharing between requests.
+- Quantisation to INT8 or INT4, using methods such as GPTQ and AWQ, reduces weight bytes read per token and speeds decode when bandwidth is the limit.
+- Speculative decoding drafts tokens with a small model and verifies them in parallel, cutting latency while preserving the target model output distribution.
+- Flash attention tiles the computation to avoid materialising the quadratic score matrix, and tensor parallelism splits layers across devices at a communication cost.
+- Judge systems by time to first token, time per output token, and throughput together, since batching and precision trade these metrics against each other.
+
+<ToolLinks tools={[{name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Send test requests to an inference API and inspect responses'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Format and validate JSON payloads and model outputs'}, {name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Tidy up serving and client code snippets'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert model sizes between megabytes, gigabytes, and beyond'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Work through KV cache and bandwidth arithmetic'}]} />

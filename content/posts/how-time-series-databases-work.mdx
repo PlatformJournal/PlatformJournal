@@ -1,0 +1,99 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A time-series database is built for one dominant pattern: measurements that arrive continuously, each stamped with a time, are almost never updated, and are queried by time range and aggregation rather than by individual identity. Server metrics, sensor readings, financial ticks, application traces, and weather observations all share this shape. A general-purpose relational database can store such data, but it pays for generality it does not need, indexing every row for random updates and storing values in formats designed for transactions. Time-series databases specialise aggressively for append-mostly writes, time-ordered storage, extreme compression, and fast range aggregation, and in exchange they accept limits on joins, updates, and arbitrary queries. Understanding that trade explains both their remarkable efficiency and the ways they can fail when used for the wrong workload.
+
+## The data model: timestamp, tags, and fields
+
+Most time-series systems describe a data point with three parts. The timestamp says when the measurement was taken, usually with nanosecond, microsecond, or millisecond precision depending on the system. Tags are indexed metadata that identify the source and context, such as host, region, device, or service name; they are typically strings, and queries filter and group by them. Fields are the measured values themselves, such as temperature, CPU utilisation, or bytes transferred, and they are usually numeric, though some systems allow strings and booleans. A measurement name, sometimes called the metric name, groups related points together, so a point might be the `cpu` measurement, tagged with a host and core, carrying fields for user time, system time, and idle time at a given instant.
+
+The distinction between tags and fields is the most consequential modelling decision in these systems. Tags are indexed, so filtering by a tag is fast, but every distinct combination of tag values creates a distinct series, and series are the unit the storage engine must track. Fields are not indexed in the same way; they are stored in columns and scanned during aggregation. Putting a high-variety value such as a user identifier, request identifier, or full URL into a tag creates an explosion of series, while putting a value that queries filter on constantly into a field forces scans. Good modelling keeps tags to a bounded set of dimensions that queries genuinely slice by, and puts measured quantities in fields.
+
+```text
+One data point, conceptually:
+
+  measurement : cpu
+  timestamp   : 2027-01-01T10:00:00Z
+  tags        : host=web-3, region=eu-west, core=0
+  fields      : user=42.1, system=7.3, idle=50.6
+
+  A series is one unique combination of measurement + tag values.
+  Fields vary over time within the series; tags define its identity.
+```
+
+<Callout title="The one-sentence summary">
+A time-series database stores timestamped measurements as append-mostly streams, chunks them by time, compresses them with algorithms tuned for slowly changing numbers, and answers range-and-aggregate queries by scanning only the chunks and series a query actually needs.
+</Callout>
+
+## Append-mostly writes and time-ordered storage
+
+The defining workload assumption is that writes arrive roughly in time order and existing points are rarely modified. A sensor reports its current reading; it does not go back and edit last Tuesday. This assumption unlocks storage designs that would be unsafe for transactional data. New points can be appended to the current chunk for their series or time range, buffered in memory, and flushed in batches. Indexes can be built for the dimensions queries filter on, rather than for arbitrary row lookup. Old data becomes immutable, which makes compression, caching, and replication simpler because sealed chunks never change.
+
+## Chunking by time
+
+Time-series storage is partitioned into chunks, each covering a fixed time interval, such as an hour, a day, or a week, sometimes combined with a partition key such as a device group. TimescaleDB calls these chunks and implements them as internal tables behind a hypertable. InfluxDB organises data into shards by time range. Prometheus TSDB writes blocks covering roughly two-hour windows, later compacted into larger blocks. The names differ; the idea is the same.
+
+Chunking by time gives three large wins. First, queries prune: a query over the last six hours touches only the chunks overlapping that range, ignoring years of older data without even opening it. Second, retention becomes cheap: dropping data older than ninety days means deleting whole chunks, a metadata operation, instead of scanning and deleting individual rows and then vacuuming the space. Third, compression and indexing can be tuned per chunk, and recent chunks can stay in memory or on fast storage while old chunks move to cheaper tiers. Chunk size is a tuning decision with real consequences.
+
+## Compression: delta-of-delta, XOR, and dictionaries
+
+Time-series data compresses astonishingly well because consecutive points are highly predictable. Timestamps from a regular scrape or sensor arrive at nearly fixed intervals. Values change slowly, so consecutive readings share most of their bits. Tag values repeat constantly across points. Dedicated compression schemes exploit each of these facts, and they are the reason a time-series database can store billions of points in space where a row-oriented database would need far more.
+
+Delta-of-delta encoding handles timestamps. Instead of storing each timestamp, the encoder stores the difference between consecutive timestamps, and then the difference between those differences. For data sampled every ten seconds, the first differences are all ten seconds and the second differences are all zero, which can be encoded in a single bit per point in schemes derived from the Gorilla paper. Small deviations cost a few bits; only genuinely irregular timestamps cost many. The result is that regular timestamps nearly vanish from storage.
+
+XOR-based encoding, also from Gorilla and used in Prometheus and InfluxDB variants, handles floating-point values. Each value is XORed with the previous value. When values are close, the XOR result has many leading and trailing zero bits, and only the meaningful middle bits are stored, along with a compact description of where they sit. Repeated values XOR to zero and cost almost nothing. Integer fields can use delta encoding, zigzag encoding, and variable-length integers, or frame-of-reference schemes that store a base value per block plus small offsets. Dictionary encoding handles strings and tag values: each distinct string is stored once, and points reference it by a small integer code, often further compressed with run-length or bit-packing techniques because the same tag values repeat across long runs.
+
+| Technique | Applied to | Why it works | Typical effect |
+| --- | --- | --- | --- |
+| Delta-of-delta | Timestamps | Regular intervals make second differences zero | About a bit per regular point |
+| XOR encoding | Float values | Close values share leading and trailing bits | Often a few bytes per value |
+| Delta plus varint | Integer values | Counters and gauges change by small steps | Small offsets instead of full widths |
+| Dictionary encoding | Tags and strings | The same values repeat across points | One copy plus tiny codes |
+| Run-length encoding | Repeated values | Flat periods and repeated codes are common | One entry per run |
+
+## Downsampling, retention, and continuous aggregates
+
+Raw high-resolution data is valuable briefly and expensive forever. Nobody needs one-second CPU samples from three years ago, but they may need hourly averages for capacity planning. Time-series databases therefore support retention policies that delete raw data after a period, and downsampling that summarises old data at coarser resolution before deleting the original. A common pattern keeps raw points for days or weeks, one-minute aggregates for months, and one-hour or one-day aggregates for years.
+
+Continuous aggregates, materialised views, or recording rules, depending on the system, maintain these summaries incrementally as new data arrives, rather than recomputing them from raw data on every query. TimescaleDB continuous aggregates refresh buckets in the background and can be queried like tables. InfluxDB has historically used continuous queries and tasks to downsample into other measurements. Prometheus recording rules precompute expensive expressions into new series. The details differ, but the principle is shared: pay a small, steady write-time cost to make common aggregate queries read far less data.
+
+<Callout title="Cardinality is the silent limit" tone="orange">
+Every unique combination of tag or label values creates a series the engine must index and track in memory. Unbounded values such as user IDs, request IDs, or raw URLs in tags can create millions of series, exhaust memory, and slow every query, even though total data volume looks modest.
+</Callout>
+
+## The cardinality problem
+
+Cardinality, the number of distinct series, is the resource that most often breaks time-series deployments. Each series needs index entries, in-memory state for the current chunk, and bookkeeping for compaction and queries. A system handling a million points across ten thousand series is comfortable; the same million points spread across a million series, each with one point, is a memory and indexing disaster. This is why every guide warns against putting unbounded identifiers in tags or labels. A label for HTTP status code has a handful of values. A label for the exact request path, including identifiers embedded in it, has effectively unbounded values and will eventually take the system down.
+
+## Out-of-order and late data
+
+Real data does not always arrive in perfect order. Devices buffer readings while offline and upload them in bursts. Clocks skew. Pipelines retry. A point stamped an hour ago may arrive now, after its chunk has been sealed and compressed, and after continuous aggregates for that hour have already been computed. Systems handle this with varying grace. Recent chunks usually accept out-of-order points into an in-memory buffer and merge them on flush. Some engines allow writes into older chunks by rewriting or appending side files that queries must merge. Prometheus historically rejected samples older than the head block window, and later added limited out-of-order support with a configured window. TimescaleDB accepts late rows into the appropriate chunk, with continuous aggregate refresh policies deciding how far back corrections propagate.
+
+Duplicates raise a related question: if the same series and timestamp arrive twice with different values, is the second a correction that replaces the first, or an error to reject? InfluxDB treats a repeated point with the same measurement, tags, and timestamp as an overwrite of the fields. Prometheus treats conflicting samples at the same timestamp as errors. Neither answer is universally right; the correct behaviour depends on whether sources resend corrected values or whether duplicates indicate a bug.
+
+## InfluxDB, TimescaleDB, and Prometheus compared
+
+These three systems represent different points in the design space. Prometheus is a monitoring system first: it pulls metrics by scraping targets, stores samples in its local TSDB, and answers queries in PromQL, with alerting built around the same model. Its storage is optimised for recent operational data, with retention typically measured in weeks, and long-term storage delegated to remote-write systems. InfluxDB is a general time-series database with push-based ingestion, a measurement-tag-field model, and query languages that have evolved across versions, aimed at metrics, sensors, and events with longer retention. TimescaleDB is PostgreSQL extended with hypertables, columnar compression, and continuous aggregates, so it offers full SQL, joins with relational data, and transactions, at the cost of carrying a general-purpose database underneath.
+
+| System | Model | Ingestion | Query language | Strength | Watch out for |
+| --- | --- | --- | --- | --- | --- |
+| Prometheus | Metric plus labels, one value | Pull scraping | PromQL | Monitoring and alerting | Local retention, cardinality |
+| InfluxDB | Measurement, tags, fields | Push, line protocol | InfluxQL, Flux, SQL in newer versions | Sensor and metrics scale | Tag cardinality, version changes |
+| TimescaleDB | Relational tables, hypertables | SQL inserts and COPY | SQL | Joins, transactions, familiar tooling | Chunk and index tuning |
+
+## Query patterns that shape the design
+
+Time-series queries have a recognisable grammar: filter by time range and tags, group by one or more dimensions, aggregate values into time buckets, and often compute rates, ratios, or percentiles. A dashboard query asks for average latency per service in five-minute buckets over the last day. An alert asks whether error rate over the last ten minutes exceeds a threshold. A capacity query asks for the ninety-fifth percentile of disk usage per host over the last month. Engines accelerate these patterns by pruning chunks by time, selecting series through the tag index, scanning compressed columns for only the needed fields, and using precomputed aggregates when the requested resolution allows.
+
+## Key takeaways
+
+- Time-series data is append-mostly, timestamped, and queried by range and aggregation, which lets specialised engines drop transactional generality.
+- The model separates identity from measurement: tags or labels define a series and are indexed, while fields hold the changing values.
+- Chunking by time makes queries prune old data, retention delete whole chunks cheaply, and recent data stay on fast storage.
+- Delta-of-delta timestamps, XOR-encoded floats, and dictionary-encoded tags compress regular data to a fraction of its raw size.
+- Downsampling and continuous aggregates keep coarse history after raw data expires, but only composable statistics roll up correctly.
+- Cardinality, the number of distinct series, is the usual breaking point, so unbounded identifiers must never become tags or labels.
+- Late, out-of-order, and duplicate points need explicit policy, because sealed chunks and precomputed aggregates assume order.
+- Prometheus, InfluxDB, and TimescaleDB optimise for monitoring, telemetry ingestion, and SQL respectively, so fit matters more than raw benchmarks.
+
+<ToolLinks tools={[{name:'CSV to JSON Converter',url:'https://meridianparagon.com/csv-to-json',note:'Convert exported measurements into JSON for analysis or import'}, {name:'Unix Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Translate epoch values into readable dates and back'}, {name:'Date Difference Calculator',url:'https://meridianparagon.com/date-difference-calculator',note:'Measure retention windows and gaps between timestamps'}, {name:'Average Mean Median Mode Calculator',url:'https://meridianparagon.com/average-mean-median-mode-calculator',note:'Check aggregates over a sample of readings by hand'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Estimate storage before and after compression'}]} />

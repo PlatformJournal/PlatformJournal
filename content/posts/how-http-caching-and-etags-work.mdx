@@ -1,0 +1,118 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+The fastest HTTP request is the one that never leaves the browser, and the second fastest is the one a nearby cache answers instead of your origin server. HTTP caching is the set of rules that decides when a stored response may be reused, when it must be checked with the server first, and when it must not be stored at all. Done well, it makes sites feel instant and cuts server load; done badly, it serves stale pages or leaks private data into shared caches. Fortunately the whole system rests on a small number of headers with precise meanings.
+
+## Freshness, staleness, and revalidation
+
+Every cached response has an age and a freshness lifetime. While the age is below the lifetime, the response is fresh and can be reused without contacting the server. Once it passes that boundary it becomes stale, which does not mean deleted: a stale response can often be revalidated, meaning the cache asks the origin whether its copy is still good. If the origin says yes, it replies with a tiny 304 Not Modified response and the cache serves the stored body, saving almost all the bandwidth of a full download. If the origin says no, it sends the new response, which replaces the stored one.
+
+<Callout title="The one-sentence summary">
+HTTP caching stores responses with a freshness lifetime set mainly by Cache-Control; fresh copies are served directly, stale copies are revalidated cheaply with ETag or Last-Modified, and directives such as private, no-store, and immutable control who may store what and for how long.
+</Callout>
+
+This two-part design, freshness plus validation, is the heart of the system. Freshness avoids requests entirely, which is best for latency. Validation avoids re-sending bodies, which is best when freshness cannot be guaranteed but content changes rarely. A well-tuned site uses long freshness for assets that never change, short freshness with validation for pages that change occasionally, and no storage at all for genuinely private or volatile responses.
+
+## Cache-Control: the main control panel
+
+Cache-Control is the primary header, sent on responses to describe storage rules and on requests to express client preferences. Its directives are comma-separated, and several can combine. The most important response directives are worth memorising precisely, because confusing similar-sounding ones is the most common caching bug.
+
+| Directive | Meaning |
+| --- | --- |
+| max-age=3600 | Fresh for 3600 seconds from generation |
+| s-maxage=86400 | Like max-age, but only for shared caches; overrides max-age there |
+| private | Only a single-user cache, such as a browser, may store it |
+| public | Shared caches may store it, even if it would normally be private |
+| no-cache | May store, but must revalidate before every reuse |
+| no-store | Must not store any part of the response at all |
+| must-revalidate | Once stale, must not serve without successful revalidation |
+| immutable | Body will never change during its freshness lifetime |
+| stale-while-revalidate=60 | May serve stale for 60 seconds while refreshing in background |
+| stale-if-error=600 | May serve stale if the origin errors, for up to 600 seconds |
+
+The distinction between no-cache and no-store trips up almost everyone. No-cache is badly named: it permits storage but requires revalidation before reuse, which pairs naturally with an ETag so revalidation usually returns a cheap 304. No-store is the strong prohibition, appropriate for banking pages, one-time codes, and anything sensitive. Reaching for no-store when no-cache was intended throws away validation benefits; reaching for no-cache when no-store was intended leaves sensitive data on disk.
+
+Request directives let clients push back. A browser hard-reload sends Cache-Control: no-cache to force revalidation, and max-age=0 similarly demands a fresh check. Servers and intermediaries should respect these within reason, because they are how users and developers escape a bad cached state. At the same time, a shared cache must not let one client's request directives poison responses for everyone else.
+
+## Validators: ETag and Last-Modified
+
+Revalidation needs a validator, a compact fingerprint the cache can send back to ask whether its copy still matches. HTTP provides two. Last-Modified is a timestamp of when the resource last changed; the cache returns it in If-Modified-Since, and the server replies 304 if nothing changed after that moment. It is simple and often automatic for static files, but its one-second resolution is coarse, clock differences can confuse it, and it says nothing about content that changed and changed back.
+
+ETag, short for entity tag, is an opaque identifier the server assigns to a specific version of a response. The cache stores it and later sends If-None-Match with that value. If the current version has the same tag, the server replies 304 with no body; otherwise it sends the full new response with its new tag. Strong ETags guarantee byte-for-byte identity and are required for range requests. Weak ETags, prefixed with W/, claim only semantic equivalence, which suits dynamically generated pages whose bytes vary slightly between renders, for example through embedded timestamps, while meaning the same thing.
+
+```http
+GET /articles/caching HTTP/1.1
+Host: example.com
+If-None-Match: "v42-9f2c"
+If-Modified-Since: Wed, 01 Jan 2025 10:00:00 GMT
+
+HTTP/1.1 304 Not Modified
+ETag: "v42-9f2c"
+Cache-Control: max-age=300, stale-while-revalidate=60
+```
+
+When both validators are present, If-None-Match takes precedence, because an exact version identifier is more reliable than a timestamp. Servers should generate ETags from content or from a version number that changes exactly when content changes. Generating a random or time-based ETag on every request defeats the purpose, since revalidation will never match and every check becomes a full download. Equally, an ETag that fails to change when content changes is worse than none, because caches will confidently serve stale data on the strength of a 304.
+
+ETags also serve concurrency control. A client editing a resource can send If-Match with the tag it based its edit on, and the server rejects the update with 412 Precondition Failed if someone else changed the resource meanwhile. The same mechanism that saves bandwidth therefore also prevents lost updates, which is a neat example of HTTP building several features on one primitive.
+
+## Private caches, shared caches, and CDNs
+
+A private cache serves one user, typically a browser cache on their device. A shared cache serves many users: a corporate proxy or, far more commonly today, a content delivery network with edge servers near visitors. The distinction matters because a response containing personalised data may be fine in a browser but dangerous in a shared cache, where the next visitor might receive someone else's page. The private directive draws exactly this line, and responses to requests with Authorization headers are treated as private by default unless explicitly marked public or given s-maxage.
+
+Shared caches also enable the s-maxage directive, which lets a site tell CDNs to keep a copy far longer than browsers do. A common pattern is a short browser lifetime with a long shared lifetime plus background revalidation, so the CDN absorbs nearly all origin traffic while browsers still check in regularly. Purging is the corresponding operational tool: when content changes urgently, the origin asks the CDN to invalidate specific URLs, rather than waiting for lifetimes to expire. Good cache design minimises reliance on purging by using versioned URLs, but purge capability remains an essential safety valve.
+
+<Callout title="Private means private" tone="orange">
+Never let personalised or authenticated responses enter a shared cache by accident. Mark them private, or no-store when they are sensitive, and remember that a Set-Cookie header alone does not stop every intermediary from storing a response.
+</Callout>
+
+## Immutable assets and hashed filenames
+
+The most effective caching pattern on the modern web is to make URLs change whenever content changes. Build tools fingerprint static assets by embedding a hash of their contents in the filename, producing names like app.8f3a2c.js. Because that URL will only ever serve those exact bytes, the response can carry a freshness lifetime of a year together with the immutable directive, telling browsers not even to revalidate on reload. When the code changes, the HTML references a new hashed filename, and visitors fetch it fresh while old files simply age out of caches.
+
+This pattern inverts the usual tension. HTML documents, which reference the current asset names, get short lifetimes and validation so updates appear promptly. The assets themselves get effectively infinite lifetimes because their names are content addresses. The result is near-perfect cache hit rates with no stale-code risk, and it is why modern frameworks fingerprint by default. The same idea applies to images, fonts, and any downloadable file whose name can carry a version.
+
+```http
+HTTP/1.1 200 OK
+Content-Type: text/javascript
+Cache-Control: public, max-age=31536000, immutable
+
+HTTP/1.1 200 OK
+Content-Type: text/html
+Cache-Control: no-cache
+ETag: "home-v128"
+```
+
+## Stale-while-revalidate and stale-if-error
+
+Strict freshness forces an unlucky visitor to wait whenever a popular response expires: the cache must revalidate synchronously before answering, and if many requests arrive together they may all rush the origin, a stampede. Stale-while-revalidate softens this by allowing the cache to answer immediately with the stale copy while it refreshes in the background, so only the refresh pays the latency and subsequent visitors get the new version. The directive takes a window in seconds during which this is permitted. For content where being seconds out of date is harmless, which is most content, this is an excellent trade.
+
+Stale-if-error applies the same philosophy to failure. If the origin returns a server error or cannot be reached, the cache may serve its stale copy for a configured window instead of showing an error page. Combined with a CDN, this turns many origin outages into non-events for visitors. Both directives are supported by major browsers and CDNs, though details vary, so they should be treated as progressive enhancement layered on sound basic headers rather than a substitute for them.
+
+## Vary: when one URL has many responses
+
+Caches normally key stored responses by URL, but some URLs return different responses depending on request headers. Content negotiation is the classic case: the same address serves different languages based on Accept-Language, or compressed and uncompressed bodies based on Accept-Encoding. The Vary response header lists the request headers that influenced selection, and a cache must then store separate variants and match them correctly. Vary: Accept-Encoding is routine and essential; without it, a cache might serve a gzip body to a client that cannot decode it.
+
+Vary is also easy to abuse. Varying on a header with many possible values, such as User-Agent or Cookie, fragments the cache into countless variants and destroys hit rates. The rule is to vary only on headers that genuinely change the response, keep their value space small, and prefer separate URLs when variants are really distinct resources. A related trap is forgetting that authentication and cookies often change responses without appearing in Vary, which is another reason personalised responses belong in private caches only.
+
+## Heuristic caching and explicit headers
+
+When a response carries no explicit freshness information, caches may guess a lifetime heuristically, commonly a fraction of the time since Last-Modified. Heuristics cause the classic mystery where an updated file keeps serving its old version from some caches but not others. The defence is simple: always send explicit Cache-Control on responses you care about, and validators as well, so no cache needs to guess. Explicit headers are also documentation; the next engineer can read the intended policy directly from the response instead of inferring it from behaviour.
+
+Debugging follows from the same headers. Browser developer tools show whether a response came from memory cache, disk cache, or the network, along with its size and timing. Response headers such as Age reveal how long a shared cache has held a copy, and CDN-specific headers often report hit or miss status. When a page looks stale, checking the actual Cache-Control and ETag values, and whether revalidation returned 304, resolves most mysteries faster than guessing at framework configuration.
+
+## A practical policy for a typical site
+
+Putting it together, a sensible default policy has four tiers. Fingerprinted static assets get public, max-age of a year, and immutable. HTML pages get no-cache with a strong ETag, or a short max-age plus stale-while-revalidate if a CDN fronts them. API responses that are public and change slowly get modest max-age with s-maxage for shared caches and validators for cheap revalidation. Authenticated or personalised responses get private, and sensitive ones get no-store. Caching works when the headers tell the truth about how content changes.
+
+## Key takeaways
+
+- Fresh responses are served from cache without a request; stale responses can be revalidated, and a 304 Not Modified reply avoids resending the body.
+- Cache-Control is the main control: max-age sets freshness, no-cache forces revalidation, no-store forbids storage, and private keeps responses out of shared caches.
+- ETag with If-None-Match is a precise version validator; Last-Modified with If-Modified-Since is coarser, and ETag takes precedence when both are sent.
+- Shared caches such as CDNs use s-maxage and must never receive personalised responses by accident.
+- Hashed asset filenames plus long max-age and immutable give near-perfect hit rates, while HTML stays short-lived so updates appear.
+- Stale-while-revalidate hides refresh latency and prevents stampedes; stale-if-error keeps serving during origin failures.
+- Vary declares which request headers select between variants, but varying on high-cardinality headers destroys hit rates.
+- Always send explicit headers; heuristic caching guesses differently in different caches and causes hard-to-reproduce staleness.
+
+<ToolLinks tools={[{name:'HTTP Status Code Reference',url:'https://meridianparagon.com/http-status-code-reference',note:'Look up status codes such as 304 Not Modified and 412'}, {name:'Redirect Header Checker',url:'https://meridianparagon.com/redirect-header-checker',note:'Inspect response headers and redirect chains'}, {name:'API Tester',url:'https://meridianparagon.com/api-tester',note:'Send requests and examine caching headers in responses'}, {name:'SSL Checker',url:'https://meridianparagon.com/ssl-checker',note:'Verify the TLS certificate of a site'}, {name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'Check DNS records for a domain'}]} />
