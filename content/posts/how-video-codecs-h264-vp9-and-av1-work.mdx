@@ -1,0 +1,100 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Raw video is absurdly large: one 1080p frame is roughly three megabytes, so thirty frames per second is on the order of a hundred megabytes a second before audio. That is why essentially every video you watch has been compressed by a codec, a coder-decoder pair that discards most of the data while keeping the picture looking much the same. H.264, VP9, HEVC, and AV1 share one recipe, refined over decades: predict each block of pixels, transform and quantise the prediction error, then entropy-code the result. Codecs differ in how cleverly each step is done and how much computation that costs — which explains why scenes break into blocks, why encoding is slow, and why streaming services keep many copies of the same film.
+
+## The core idea: send predictions, not pixels
+
+Video is full of redundancy: neighbouring pixels are usually similar, and across frames most of the scene barely changes. A codec divides each frame into blocks — macroblocks in H.264, larger coding units in newer standards — and searches for a good prediction for each, either from neighbouring pixels in the same frame (intra prediction) or from a similar region in another frame (inter prediction). It stores not the block but the residual, the difference from the prediction, plus how to reconstruct that prediction. Good predictions leave small residuals, which compress to very few bits.
+
+Codecs are therefore asymmetric. The encoder searches many modes, references, and block sizes for the best quality per bit; the decoder merely follows the bitstream. Encoding can be hundreds of times more expensive than decoding, and encoder presets are largely a dial for search effort: fast presets decide approximately, slow ones explore far more for a modest gain.
+
+<Callout title="The one-sentence summary">
+A video codec predicts each block from its neighbours or from other frames, transforms and quantises the prediction error, and entropy-codes the result — newer codecs such as AV1 predict better and code more efficiently than H.264, at the cost of far more encoding computation.
+</Callout>
+
+## Intra prediction, inter prediction, and motion estimation
+
+Intra prediction builds a block from already-decoded pixels along its top and left edges, trying directional modes — horizontal, vertical, diagonal, smooth gradient, flat average — and keeping the best match. This lets a frame stand alone, vital for stream starts and error recovery. Newer codecs offer many more directions and flexible block shapes, so odd-angled edges leave smaller residuals.
+
+Inter prediction is where most savings live. Motion estimation searches reference frames for a region resembling the current block; if found, the encoder stores a motion vector, the displacement, instead of pixels. A camera pan becomes vectors all pointing one way plus small corrections. Modern codecs add sub-pixel vectors, multiple references, prediction averaged from two references, and in AV1 warped motion modelling rotation and zoom. Motion estimation is usually encoding's most expensive part, and search thoroughness is much of what preset speed buys.
+
+## Transform, quantisation, and where quality is actually lost
+
+The residual passes through a transform, usually a discrete-cosine variant, re-expressing errors as spatial-frequency patterns: broad variations first, fine detail last. Natural images concentrate energy in low frequencies, so most coefficients are small or zero. Quantisation then divides each coefficient by a step size and rounds — the one deliberately lossy step. Small coefficients vanish; the decoder's approximation differs from the original by exactly what quantisation discarded.
+
+Quantisation step size is the main quality dial. Fine steps preserve detail at high bit cost; coarse steps cause blockiness, ringing near edges, smeared texture, and banding. Since eyes are less sensitive to fine and colour detail than brightness, codecs quantise high frequencies and chroma harder and store colour at lower resolution (chroma subsampling). Rate control continually adjusts quantisation to hit a bitrate or quality target, spending bits where they are most visible.
+
+## Entropy coding: squeezing the last redundancy
+
+Entropy coding then writes the resulting symbols — modes, motion vectors, mostly-zero coefficients — in as few bits as their probabilities allow. H.264 uses CAVLC or the more efficient CABAC, a context-adaptive arithmetic coder; VP9 and AV1 use their own multi-symbol arithmetic coders with extensive context modelling. The stage is lossless, yet better probability modelling saves a meaningful share of bitrate. It is also inherently serial, so it can bottleneck very high resolutions.
+
+## I, P, and B frames, GOPs, and seeking
+
+An I-frame uses intra prediction only and decodes alone. A P-frame predicts from earlier frames; a B-frame from past and future, usually smallest but requiring reordering, so display and decode order differ. A group of pictures (GOP) starts with an I-frame followed by dependent P and B frames.
+
+Long GOPs compress better, since I-frames are expensive, but slow seeking and propagate errors further. Streaming therefore places I-frames every few seconds, aligned across quality levels for clean bitrate switching; live encoding uses short GOPs, archival long ones, and scene cuts force a new I-frame.
+
+```text
+Display order:   I  B  B  P  B  B  P  B  B  I
+Decode order:    I  P  B  B  P  B  B  I  B  B
+                 ^           ^           ^
+              keyframes   P-frames    B-frames reference
+              stand alone  predict     past and future
+                           from past
+```
+
+## Bitrate, CRF, and how quality is targeted
+
+Bitrate, bits per second, must be constrained when bandwidth or storage is fixed, but alone it says nothing about quality: a static lecture and a confetti explosion need very different bitrates to look equally good. Constant Rate Factor (CRF), in encoders such as x264 and x265, targets consistent quality and lets bitrate float — right for files you keep, while capped bitrate suits streaming. Two-pass encoding analyses complexity first, then distributes a fixed budget where it helps most.
+
+Judging quality is its own problem. PSNR correlates poorly with perception; SSIM models structure better; VMAF, from Netflix, fuses signals into a score trained to predict human opinion and tunes streaming ladders. None is perfect, so pipelines add human checks on dark scenes, grain, animation, and sport. Grain is random and expensive to encode; AV1 instead stores a compact grain description and regenerates it when decoding.
+
+## H.264, HEVC, VP9, and AV1: the generational trade-off
+
+H.264 (2003) remains the compatibility baseline, decoded everywhere, often in hardware, with fast mature encoders. HEVC (H.265) roughly halved bitrate at similar quality in many comparisons via larger blocks and better prediction, but fragmented, expensive licensing slowed adoption. Google's royalty-free VP9 sits in HEVC's efficiency class and powers high-resolution web video. AV1, from the Alliance for Open Media and also royalty-free, adds flexible partitioning, warped and compound prediction, and better transforms; reported savings over VP9 or HEVC are typically a fifth to a third, varying with content and settings.
+
+| Codec | Era | Relative efficiency | Encoding cost | Hardware decode | Typical role |
+| --- | --- | --- | --- | --- | --- |
+| H.264 / AVC | 2003 | Baseline | Low | Universal | Compatibility fallback, live, older devices |
+| HEVC / H.265 | 2013 | Roughly 2x H.264 class | High | Widespread in TVs and phones | Broadcast, 4K discs, some streaming |
+| VP9 | 2013 | Similar class to HEVC | High | Common in browsers and Android | YouTube and web high-resolution video |
+| AV1 | 2018 | Often ~20-30% better than VP9/HEVC | Very high | Growing in recent chips | Premium streaming, bandwidth-sensitive delivery |
+
+Costs matter as much as efficiency. High-quality AV1 encoding can be many times slower than H.264 — fine for a catalogue encoded once and watched millions of times, painful for live events or a laptop export. Hardware decode likewise decides battery life; software-decoding 4K AV1 on older devices stutters and heats. Adoption follows silicon, so services choose codec per device.
+
+<Callout title="Efficiency is bought with computation" tone="orange">
+Each codec generation saves bandwidth by searching harder and modelling better, and the bill arrives as encoding time and decoder complexity. The right codec depends on how many times the video will be watched, what devices will play it, and whether encoding happens once in a data centre or live on a phone.
+</Callout>
+
+## In-loop filters, colour, and the details inside the standard
+
+A codec specification is far more than prediction and transforms. Because quantisation creates visible block boundaries, modern codecs run deblocking filters inside the decoding loop, smoothing artificial edges before frames are used as references for later prediction, so artefacts do not compound. HEVC adds sample adaptive offset, which corrects systematic brightness errors in regions; VP9 and AV1 include their own loop restoration filters that attempt to recover detail lost to quantisation. These filters are part of the standard, not optional post-processing, because encoder and decoder must agree exactly on reference frames or predictions drift apart.
+
+Colour handling adds another layer. Video is usually stored as brightness plus two colour-difference channels, subsampled so colour resolution is lower than brightness, and the bitstream signals the colour space, transfer function, and range so players interpret values correctly. High dynamic range video typically uses ten bits per channel instead of eight, which reduces banding in skies and shadows and is one reason newer codecs and profiles matter beyond bitrate: an eight-bit pipeline can show visible steps in a gradient no matter how many bits the encoder spends. Mismatched colour metadata is a common real-world failure, producing washed-out or oversaturated pictures even when compression itself is flawless.
+
+## Encoders are not the standard: software, hardware, and latency
+
+It is worth separating a codec standard, which defines the bitstream and decoder, from an encoder, which is free to make any decisions that produce a valid stream. x264, x265, libvpx, and SVT-AV1 are software encoders whose quality at a given bitrate reflects years of tuning; two encoders for the same codec can differ noticeably. Hardware encoders, such as those in GPUs and phone chips, run fixed-function silicon: they encode in real time with little power, which suits streaming, screen recording, and video calls, but their search is shallower, so at the same bitrate they typically trail a slow software encoder, sometimes by a wide margin. Choosing between them is choosing what to optimise: speed, power, latency, or bits.
+
+Latency shapes settings too. Video calling cannot use B-frames that reference the future or long lookahead analysis, because waiting for future frames delays the conversation, so conferencing encoders sacrifice efficiency for immediacy and build in resilience to packet loss. Broadcast and streaming tolerate seconds of delay and use it for better decisions. The same codec, tuned for these different worlds, produces very different results, which is why comparing codecs without stating encoder, preset, and latency constraints is almost meaningless.
+
+## Adaptive streaming ladders: many encodes, one experience
+
+Streaming rarely sends one file. A title becomes a ladder of renditions — resolutions and bitrates, often per codec — in short segments; the player measures bandwidth and switches at segment boundaries, the adaptive bitrate streaming behind HLS and DASH. Ladder design is optimisation: ideal bitrates depend on content, so large services choose per-title or per-scene parameters; a cartoon and an action film get very different ladders.
+
+Codec efficiency then becomes money: saving a fifth of bitrate across billions of viewing hours cuts delivery cost and lifts quality on constrained connections. Prediction modes, quantisation, entropy contexts, and GOP alignment are the difference between holding high definition on a weak link and collapsing to a blur.
+
+## Key takeaways
+
+- Raw video is far too large to store or send, so codecs predict each block, transform and quantise the prediction error, and entropy-code the result.
+- Intra prediction uses neighbouring pixels in the same frame; inter prediction uses motion estimation to copy blocks from other frames, storing motion vectors instead of pixels.
+- Quantisation is the lossy step and the main quality dial: coarse steps save bits and cause blockiness, ringing, and banding, while fine steps preserve detail at higher bitrate.
+- Entropy coding, such as CABAC in H.264, is lossless and assigns short codewords to probable symbols using context-adaptive probability models.
+- I-frames stand alone, P-frames predict from the past, and B-frames from past and future; GOP length trades compression against seeking speed and error resilience.
+- Bitrate targets suit fixed bandwidth, CRF targets consistent quality, and metrics such as VMAF help tune encodes, though none replaces watching difficult scenes.
+- H.264 is the universal baseline, HEVC and VP9 are roughly a generation more efficient, and AV1 often saves a further fifth to a third, at much higher encoding cost.
+- Hardware decode support and battery impact decide real-world adoption as much as compression efficiency does.
+- Adaptive streaming encodes a ladder of renditions per title and switches between them as bandwidth changes, turning codec efficiency into lower delivery cost and better quality.
+
+<ToolLinks tools={[{name:'Video Compressor',url:'https://meridianparagon.com/video-compressor',note:'Reduce video file size before uploading or sharing'}, {name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert bitrates, file sizes, and storage estimates between units'}, {name:'Image Compressor',url:'https://meridianparagon.com/image-compressor',note:'Compress thumbnails and poster frames for faster pages'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out bitrate savings between codecs as percentages'}, {name:'Video to MP3',url:'https://meridianparagon.com/video-to-mp3',note:'Extract the audio track from a video as an MP3 file'}]} />

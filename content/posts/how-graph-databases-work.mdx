@@ -1,0 +1,105 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Some questions are about things, and some are about connections between things. Who is connected to whom, which accounts share a device, what did people who bought this also buy, which services depend on the one that just failed: these are relationship questions, and answering them with tables full of foreign keys means joining the same table to itself repeatedly. Graph databases exist for this shape of problem. Instead of storing relationships as values to be matched at query time, they store them as first-class structures that can be followed directly, like pointers in memory. That decision changes both data modelling and how query cost grows.
+
+## Nodes, edges, and properties
+
+A graph is made of nodes, also called vertices, and edges, also called relationships, connecting them. In a property graph, the model used by Neo4j and several other systems, both nodes and edges can carry properties: key-value pairs such as a name, a timestamp, or a weight. Nodes usually have one or more labels that classify them, such as Person, Account, or Product, and edges have a type and a direction, such as FOLLOWS, PURCHASED, or TRANSFERRED_TO. Direction matters for meaning, but a traversal can follow an edge in either direction, so you do not need to store every relationship twice just to walk it backwards.
+
+Consider a small social and commerce graph. Alice is a Person node; a FOLLOWS edge points from Alice to Bob with a since property; a PURCHASED edge points from Alice to a Product node for headphones, carrying price and order identifier; Bob has a REVIEWED edge to the same product with a rating. No join table is needed: the purchase is the connection itself, and it holds its own data. In a relational schema many-to-many relationships are demoted to tables; in a graph they are promoted to citizens. Adding a new label or edge type also needs no migration of existing data, though production systems still support constraints and indexes, and consistent naming is what keeps queries understandable.
+
+<Callout title="The one-sentence summary">
+A graph database stores nodes and the edges between them as first-class, property-carrying structures, so relationship queries follow stored connections directly instead of reconstructing them with joins at query time.
+</Callout>
+
+## Index-free adjacency: the core storage idea
+
+The phrase that defines native graph storage is index-free adjacency. In a relational database, finding the neighbours of a row means searching an index for rows whose foreign key equals this row's key. The index makes that search fast, roughly logarithmic in the size of the table, but the cost still depends on the size of the whole dataset, and every hop of a multi-step query repeats the process. In a native graph store, each node record contains direct references to its incident edges, and each edge record points to its two endpoint nodes and to the next edge in each endpoint's adjacency list. Following a relationship is therefore a pointer chase, not an index lookup. The cost of expanding one node depends on how many relationships that node has, not on how many nodes exist in the database.
+
+Neo4j's classic record design illustrates the idea concretely. Node records and relationship records live in separate store files as fixed-size records, so a record's location can be computed from its identifier. A node record holds pointers to its first relationship and its properties. A relationship record holds its type, its start and end node identifiers, pointers to the previous and next relationship for both endpoints, forming doubly linked lists per node, and a pointer to its own properties. Property records store keys and values, with longer strings and arrays spilling into dynamic stores. Modern versions add different record formats and clustering, but the principle survives: adjacency is materialised in the storage layout itself.
+
+This is also the distinction between a native graph database and a graph layer over another store. You can model a graph in relational or key-value storage, as large social networks do, but each hop then becomes an index probe or remote fetch rather than a local pointer follow. Native storage shines when traversals are deep or exploratory and the working set fits the page cache, because random access is unforgiving to disks.
+
+## Property graphs versus RDF
+
+There are two major graph models. The property graph treats nodes and edges as objects with labels, types, and property maps, and underlies Cypher, Gremlin, and the standardised GQL. RDF, from the semantic web world, represents everything as triples: subject, predicate, object. Alice follows Bob is one triple; her name is another whose object is a literal. Plain RDF has no property maps on edges, so annotating a relationship needs reification or named graphs. Settle the edge-property question before committing, because it shapes every query you will write.
+
+| Aspect | Property graph | RDF |
+| --- | --- | --- |
+| Basic unit | Node and edge, each with properties | Subject-predicate-object triple |
+| Edge data | Properties directly on the edge | Needs reification or named graphs |
+| Typical query language | Cypher, Gremlin, GQL | SPARQL |
+| Strength | Application traversal, operational queries | Data integration, shared vocabularies, reasoning |
+| Typical systems | Neo4j, Amazon Neptune property graph mode | Triple stores, knowledge graph platforms |
+
+## Querying: Cypher patterns and Gremlin traversals
+
+Cypher, created for Neo4j and now influential well beyond it, is a declarative pattern-matching language. You draw an ASCII-art picture of the subgraph you want, and the engine finds matches. The query below finds friends of friends who bought a product Alice has not bought, ranked by how many of her friends bought it, a classic recommendation shape.
+
+```cypher
+MATCH (alice:Person {name: 'Alice'})-[:FOLLOWS]->(friend:Person)
+      -[:PURCHASED]->(product:Product)
+WHERE NOT (alice)-[:PURCHASED]->(product)
+RETURN product.name AS recommendation, count(DISTINCT friend) AS friends
+ORDER BY friends DESC
+LIMIT 10;
+```
+
+Read it left to right: start at the Person node named Alice, follow outgoing FOLLOWS edges to friends, then their PURCHASED edges to products, exclude anything Alice already purchased, and aggregate. The pattern is the query. Variable-length paths use a star with a range, so a pattern such as `[:TRANSFERRED_TO*1..4]` follows money through up to four hops, which is exactly the kind of question that becomes painful in SQL.
+
+Gremlin, from Apache TinkerPop, takes the opposite, imperative approach: a traversal is a pipeline of steps that walk the graph. The same recommendation looks like a chain of step calls.
+
+```text
+g.V().has('Person','name','Alice')
+  .out('FOLLOWS')
+  .out('PURCHASED')
+  .groupCount().by('name')
+  .order(local).by(values, desc)
+  .limit(local, 10)
+```
+
+Declarative pattern matching lets the engine choose starting points and expansion order, much as a SQL optimiser does, while an explicit traversal gives precise control over the walk. Both compile to the same primitives: find starting nodes through an index, expand relationships, filter, and aggregate. A good graph query starts at a selective anchor, such as a specific account, and expands outward; a bad one scans every node of a common label.
+
+## Traversal cost versus SQL joins
+
+The performance argument for graphs is about how cost scales with depth. In SQL, a friends-of-friends-of-friends query is a chain of self-joins. Each join must match keys across the whole relationship table or probe an index per intermediate row, and the intermediate result can explode combinatorially before filters apply. Optimisers, indexes, and materialised paths can tame this, and for fixed shallow patterns relational databases are often fine. But the cost of each additional hop is tied to table sizes and join selectivity, and writing a correct, fast five-hop query with cycle handling in SQL is genuinely hard.
+
+In a graph traversal, cost is tied to the subgraph actually visited. Expanding a node touches its adjacency list; if average degree is modest and filters prune early, a deep traversal from one anchor stays cheap even with billions of edges, because the rest of the graph is never touched. This locality is the real product. It also explains the failure mode: if the anchor is highly connected or the pattern too permissive, the traversal visits a huge fraction of the graph and can be slower than a well-indexed relational query. Graphs reward selective starting points and punish vague ones.
+
+## Supernodes and the skew problem
+
+Real graphs are rarely uniform. Degree distributions are skewed: a celebrity account may have tens of millions of followers, a popular product millions of purchases, a shared infrastructure node such as a common IP address or a payment processor may connect to enormous numbers of accounts. Such supernodes break the assumption that expanding a node is cheap. A two-hop query through a supernode can generate millions of intermediate results, most of them useless, and a single supernode's adjacency list may not fit comfortably in cache.
+
+Engines and modellers fight this in several ways. Relationship types and directions let traversals expand only the relevant slice of a node's edges. Query writers add limits, time windows, and property filters early, and avoid expanding through known hubs, sometimes treating hub connections as attributes rather than edges. In fraud systems a device shared by a handful of accounts is a strong signal, while a carrier-grade NAT address shared by a million accounts is noise, so degree-aware scoring is essential. In a graph, the shape of the data is part of the query plan.
+
+## Graph algorithms: beyond pattern matching
+
+Traversals answer questions about specific neighbourhoods. Graph algorithms answer questions about the whole structure, and most graph platforms ship libraries for them. Shortest path finds the cheapest route between two nodes, with variants such as Dijkstra's algorithm for weighted edges and bidirectional search for speed; it powers routing, dependency analysis, and finding how two entities are connected. PageRank and its relatives score node importance by propagating influence along edges, originally for web pages and now for ranking entities, detecting influential accounts, and seeding recommendations. Community detection algorithms such as Louvain partition the graph into densely connected clusters, revealing fraud rings, customer segments, or tightly coupled microservices. Centrality measures, triangle counting, and connected components round out the standard toolkit.
+
+These algorithms sweep the whole graph repeatedly, so they often run in a dedicated analytics engine or batch job that writes scores back as node properties. A common pattern is to run community detection nightly, store a community identifier on each account, and let real-time fraud checks ask whether a transaction crosses into a known bad community.
+
+<Callout title="Locality is the feature, and the risk" tone="orange">
+Graph queries are fast when they start at a selective anchor and visit a small subgraph. Start at a supernode, or write a pattern with no anchor at all, and the same engine will traverse an enormous share of your data. Design queries and models around degree and selectivity, not just correctness.
+</Callout>
+
+## Where graphs earn their keep
+
+Fraud detection is the canonical case because fraud is a network phenomenon. Rings share devices, addresses, and payment instruments; mule accounts form chains moving money through many hops. A graph lets an investigator start from one flagged account and expand through shared attributes, and lets a real-time check ask whether a new account is two hops from a known bad actor through a rare device. Recommendation uses the same machinery in a friendlier direction, and the path itself explains the suggestion. Knowledge graphs connect entities and facts so search can traverse relationships instead of relying only on keyword overlap. Identity resolution, access-control analysis, and supply-chain traceability share the signature: the question spans several hops and the path matters.
+
+## When not to use a graph database
+
+Graphs are specialised, and using one as a general-purpose store usually ends in regret. If your workload is single-record lookups, large scans, or reporting aggregations, a relational or columnar database will be faster and better understood. If relationships are shallow and fixed, such as orders belonging to customers, foreign keys already express that perfectly. Graphs are also harder to shard, because traversals hate network hops: cutting a graph across machines turns expansions into remote calls, so native systems historically scaled up before scaling out. A pragmatic architecture often pairs a relational system of record with a graph fed by change data capture, bought deliberately when traversal questions are central. If removing the relationships would remove the point of the application, consider a graph; otherwise stay relational.
+
+## Key takeaways
+
+- A property graph stores labelled nodes and typed, directed edges, both carrying properties, so many-to-many relationships become first-class data instead of join tables.
+- Index-free adjacency means each node points directly to its relationships, so expanding a node costs in proportion to its degree, not the size of the whole database.
+- Property graphs suit application traversal with edge attributes; RDF triples suit data integration, shared vocabularies, and reasoning, queried with SPARQL.
+- Cypher matches declarative ASCII-art patterns while Gremlin walks explicit traversal steps, but both execute as anchored expansions with filtering and aggregation.
+- Traversal cost tracks the visited subgraph, which beats chained self-joins for deep, selective relationship questions and loses when patterns are vague.
+- Supernodes with extreme degree break locality assumptions and need type-filtered expansion, early limits, modelling workarounds, and degree-aware scoring.
+- Shortest path, PageRank, and community detection analyse global structure, often in batch, with scores written back for online queries.
+- Fraud rings, recommendations, knowledge graphs, and dependency analysis are strong fits; scans, reporting, and shallow fixed relationships belong in relational or columnar stores.
+
+<ToolLinks tools={[{name:'CSV to JSON',url:'https://meridianparagon.com/csv-to-json',note:'Convert node and edge CSV exports into JSON for graph import'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print graph query results and property maps'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate sample people, accounts, and products to seed a test graph'}, {name:'UUID Generator',url:'https://meridianparagon.com/uuid-generator',note:'Create stable unique identifiers for nodes before loading them'}, {name:'SQL Formatter',url:'https://meridianparagon.com/sql-formatter',note:'Format the relational queries you compare against graph traversals'}]} />

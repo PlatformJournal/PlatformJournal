@@ -1,0 +1,101 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Automatic speech recognition looks deceptively simple from outside: audio goes in, text comes out. Inside, a system must turn a vibrating pressure signal into words while coping with accents, background noise, overlapping speakers, mumbling, homophones, and languages that divide sound into words very differently. Modern systems do this with neural networks trained on enormous amounts of audio paired with transcripts, and OpenAI's Whisper became the best-known example because it traded narrow specialisation for broad robustness across languages and recording conditions. Understanding Whisper means understanding the whole pipeline: how audio becomes features, how sequence models map sound to text, how multitask training tokens control behaviour, and how decoding and evaluation can mislead if handled carelessly.
+
+## From waveform to features a network can use
+
+Raw audio is usually sampled tens of thousands of times per second, commonly at sixteen kilohertz for speech models. Feeding every sample directly to a large network is possible, and some architectures do learn from waveforms, but most recognition systems first compress audio into a time-frequency representation. The signal is sliced into short overlapping windows, typically a few tens of milliseconds each, short enough that speech sounds roughly stationary within a window. A Fourier transform of each window shows how much energy sits at each frequency, producing a spectrogram: time along one axis, frequency along the other, intensity as brightness.
+
+Human hearing does not resolve frequencies linearly; we distinguish low frequencies more finely than high ones. The mel scale captures that perceptual spacing, so spectrograms are usually warped onto mel-spaced filter banks and log-compressed, giving a log-mel spectrogram. Whisper's original models use eighty mel channels, with later large variants using more, and each frame advances by roughly ten milliseconds before the encoder reduces the sequence further.
+
+Preprocessing choices matter more than they appear to. Resampling to the rate the model expects, converting stereo to mono sensibly, avoiding aggressive noise suppression that deletes consonants, and keeping volume in a normal range all affect accuracy.
+
+## CTC versus attention encoder-decoders
+
+Two families of architecture dominate modern recognition. Connectionist Temporal Classification, CTC, trains a network to emit a probability distribution over characters or subword units at every audio frame, including a special blank symbol. Because there are far more frames than output symbols, many alignments correspond to the same transcript: a letter can repeat across frames, blanks can separate repeated letters, and collapsing repeats and removing blanks recovers the text. CTC training sums probability over all valid alignments, so the model learns without anyone labelling exactly when each sound occurs. CTC models are naturally suited to streaming, since output can be produced as audio arrives, but they make strong independence assumptions between output steps and usually benefit from an external language model to choose between acoustically similar word sequences.
+
+Attention-based encoder-decoder models take a different approach. An encoder reads the whole audio feature sequence and builds contextual representations. A decoder then generates text tokens one at a time, attending back to the encoder output to decide which part of the audio is relevant for the next token, while also conditioning on the tokens already generated. That built-in language modelling makes such systems fluent and good at punctuation and formatting, and it lets one model perform several tasks depending on prompt tokens. The cost is that decoding is sequential, errors can compound because each generated token influences the next, and the model can occasionally hallucinate fluent text that was never spoken, especially over silence or noise.
+
+| Approach | How output is produced | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| CTC | Symbol probabilities per audio frame, collapsed to text | Fast, streamable, monotonic alignment | Weak internal language model, needs help with ambiguity |
+| Attention encoder-decoder | Autoregressive tokens attending to encoded audio | Fluent, punctuated, multitask, multilingual | Sequential decoding, hallucination risk, harder to stream |
+| Transducer | Joint audio and label prediction per step | Streaming with language context | More complex training and decoding |
+
+Transducers, common in commercial streaming, combine elements of both. Whisper is an attention encoder-decoder, explaining its polished transcripts and characteristic failures.
+
+<Callout title="The one-sentence summary">
+Whisper converts audio to a log-mel spectrogram, encodes it with a Transformer, and autoregressively decodes text tokens under the control of special task tokens, having learned from hundreds of thousands of hours of weakly supervised audio and transcripts.
+</Callout>
+
+## Whisper's architecture and weakly supervised training
+
+Whisper is an encoder-decoder Transformer. The encoder begins with a small convolutional stem that downsamples the spectrogram, adds positional information, and passes the sequence through Transformer blocks where self-attention lets every audio frame draw context from surrounding frames. The decoder is a causal Transformer: it generates tokens left to right, attending to its own previous tokens and cross-attending to the encoder output. Model sizes range from tiny versions suitable for phones and laptops to large versions with well over a billion parameters, trading speed and memory against accuracy, especially for lower-resource languages.
+
+The training data is the real story. Rather than relying only on carefully transcribed studio corpora, Whisper was trained on roughly six hundred and eighty thousand hours of audio with transcripts collected from the web, a strategy called weak supervision. The transcripts are noisy: subtitles contain errors, translations are imperfect, and alignment is approximate. Automated filtering removed some low-quality pairs, and the sheer scale compensated for the noise. A substantial share of the data is non-English, and some of it pairs non-English speech with English translation, teaching translation alongside transcription.
+
+That breadth explains Whisper's robustness to accents, music, and far-field microphones, and also its odd errors: trained on web subtitles, it may reproduce caption artefacts under uncertainty.
+
+## Multitask tokens, language identification, and timestamps
+
+Whisper is controlled by special tokens fed to the decoder before generation begins. A start-of-transcript token opens the sequence, followed by a language token identifying the spoken language, a task token choosing transcription or translation into English, and optionally a token requesting or suppressing timestamps. Because these controls are just tokens in the same vocabulary, one network performs language identification, transcription, translation, and timestamp prediction without separate heads or separate models.
+
+```text
+<|startoftranscript|> <|en|> <|transcribe|> <|0.00|>
+Welcome back to the show. <|4.20|> <|4.20|>
+Today we are talking about speech models. <|8.60|>
+<|endoftext|>
+```
+
+Language identification works by examining the decoder's probability distribution over language tokens at the start, or by letting the model predict the language itself when none is specified. Specifying the language when you know it removes one source of error, particularly for short clips and closely related languages. Timestamps are also tokens, quantised to small increments, interleaved with text so each segment carries approximate start and end times. They are learned predictions, not measurements from forced alignment, so they are useful for subtitles and navigation but can drift, especially around silence, music, or rapid speaker changes. Applications needing precise word timings usually run a separate alignment step against the audio.
+
+Long recordings are handled by chunking. Whisper processes windows of up to about thirty seconds, advancing through the file and using previous text as a prompt for continuity. Chunk boundaries can split words or sentences, and prompting with earlier output helps consistency while also risking error propagation, where a mistaken name or phrase is faithfully repeated. Careful implementations merge segments, handle overlaps, and avoid feeding back obvious hallucinations.
+
+## Decoding, temperature fallback, and hallucination control
+
+Decoding turns token probabilities into a final transcript. Greedy decoding picks the most likely token each step and is fast; beam search keeps several candidate sequences and can improve accuracy at extra cost. Whisper's reference implementation adds temperature fallback: it first decodes deterministically, checks quality heuristics such as average log probability and compression ratio of the output, and if the result looks degenerate, for example highly repetitive, it retries at higher temperatures that sample more randomly. The idea is that a failed greedy decode is often stuck in a repetition loop, and a more exploratory sample may escape it.
+
+These heuristics exist because encoder-decoder models can hallucinate over non-speech. Silence, applause, music, or a muted microphone may produce confident, fluent, entirely invented sentences, sometimes resembling subtitle credits. Voice activity detection before transcription, discarding segments with high no-speech probability, and sanity-checking output length against audio duration are standard defences. Prompting with names and terminology helps spelling, but a misleading prompt can inject words never said.
+
+## Measuring quality: word error rate and its limits
+
+The standard metric is word error rate, WER. The hypothesis transcript is aligned with a reference transcript, and substitutions, deletions, and insertions are counted and divided by the number of reference words. A WER of five percent on clean read speech is strong; the same system might exceed twenty percent on noisy meetings, accented speech, or a low-resource language. Character error rate is often reported instead for languages without clear word boundaries.
+
+| Error type | Meaning | Example effect |
+| --- | --- | --- |
+| Substitution | A wrong word replaces the right one | Recognising ship instead of sheep |
+| Deletion | A spoken word is missing | Dropping a quiet not, reversing meaning |
+| Insertion | An extra word appears | Adding fillers or hallucinated phrases |
+
+WER hides as much as it reveals. It weights every word equally, so missing a name, a number, or a negation costs the same as missing a filler, though the practical damage differs enormously. It depends on normalisation choices: punctuation, capitalisation, number formatting, and contractions must be standardised before scoring, or comparisons between systems are meaningless. Serious evaluation also checks timestamps, speaker attribution, latency, and error patterns across accents, noise, and domain vocabulary.
+
+<Callout title="Fluency is not evidence" tone="orange">
+An attention decoder produces plausible language by design, so a smooth transcript is not proof that the words were spoken. Silence and noise can yield confident hallucinations, which is why voice activity detection and quality checks belong in every deployment.
+</Callout>
+
+## What Whisper does not do: diarization and streaming
+
+Whisper transcribes words but does not identify who spoke them. Speaker diarization, answering who spoke when, requires separate models that embed voice characteristics, cluster segments by speaker, and merge the result with transcript timestamps. Pipelines often run diarization first, transcribe each speaker's segments, and then interleave them, but overlapping speech, similar voices, and short interjections remain hard. Treating a plain Whisper transcript as a meeting record without diarization loses exactly the information meetings care about.
+
+Streaming is the other gap. Whisper was designed for offline transcription of complete audio windows, so live captions require chunking the stream and repeatedly transcribing partial audio, then reconciling revisions as more context arrives. That works, with latency and flickering text as costs, but purpose-built streaming models using CTC or transducers emit stable partial results with lower delay. Choosing between them is a product decision: offline accuracy and multilingual breadth favour Whisper-style models, while live conversation, voice assistants, and call-centre assistance favour streaming architectures even at slightly higher error rates.
+
+## Privacy, on-device models, and choosing a deployment
+
+Speech is sensitive data. Recordings reveal identity, health, location, and private conversation, and voice itself is a biometric. Sending audio to a cloud API may be acceptable for public podcasts and unacceptable for medical dictation, legal interviews, or internal meetings. Whisper's open weights make local deployment practical: smaller models run on laptops and phones, larger ones on a workstation GPU, and quantised or distilled variants reduce memory and latency further. On-device processing keeps audio under the user's control and works offline, at the cost of battery, heat, and maintaining the software yourself.
+
+Deployment should follow the audio, not the leaderboard. Feed the model clean, correctly formatted audio, specify language when known, guard against silence hallucinations, evaluate on your own recordings, and remember that a transcript is a probabilistic reading of sound, not a recording of truth.
+
+## Key takeaways
+
+- Speech models usually read log-mel spectrograms, a perceptually warped time-frequency view of audio, rather than raw samples alone.
+- CTC emits per-frame symbols and streams naturally, while attention encoder-decoders generate fluent tokens autoregressively and can hallucinate.
+- Whisper is a Transformer encoder-decoder trained on roughly 680,000 hours of weakly supervised web audio and transcripts.
+- Special tokens control language, transcription versus translation, and timestamps within a single multitask model.
+- Long audio is chunked into roughly thirty-second windows, with prompting for continuity and some risk of error propagation.
+- Temperature fallback retries degenerate decodes, and voice activity detection guards against transcripts invented from silence.
+- Word error rate counts substitutions, deletions, and insertions, but hides which words matter and how errors distribute across speakers.
+- Whisper provides neither speaker diarization nor native low-latency streaming; both need additional systems or different architectures.
+- Open weights enable private on-device deployment, with smaller and quantised models trading some accuracy for speed and memory.
+
+<ToolLinks tools={[{name:'Video to MP3',url:'https://meridianparagon.com/video-to-mp3',note:'Extract audio tracks from videos before transcription'}, {name:'Word Counter',url:'https://meridianparagon.com/word-counter',note:'Count words in transcripts and compare reference lengths'}, {name:'Text Summarizer',url:'https://meridianparagon.com/text-summarizer',note:'Summarise long meeting and interview transcripts'}, {name:'Image to Text',url:'https://meridianparagon.com/image-to-text',note:'Extract text from slides and screenshots alongside audio'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Calculate word error rates and accuracy percentages'}]} />

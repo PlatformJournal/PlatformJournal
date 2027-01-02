@@ -1,0 +1,97 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+A modern GPU is not a faster CPU. It is a different kind of machine, built on the opposite bet about where performance comes from. A CPU spends most of its silicon on making a small number of instruction streams run as fast as possible: deep pipelines, branch predictors, large caches, and out-of-order execution that squeezes parallelism out of code that was written sequentially. A GPU spends its silicon on arithmetic units and assumes the opposite: that you have an enormous amount of independent work, thousands or millions of nearly identical operations, and that you would rather run them all slowly in parallel than a few of them quickly. CUDA, NVIDIA's programming platform, is the most widely used way to express that work, and its ideas — warps, blocks, a steep memory hierarchy, and latency hiding by switching between ready work — explain both why GPUs dominate graphics and AI and why some programs gain nothing from them.
+
+## The core idea: throughput through massive parallelism
+
+Graphics made this design inevitable. Rendering a frame means computing a colour for millions of largely independent pixels with the same shading program. The hardware that evolved is a factory floor of simple calculators: a typical data-centre GPU has on the order of a hundred or more streaming multiprocessors, each with dozens of floating-point units, giving tens of thousands of arithmetic lanes. Clock speeds are lower than a CPU's and any single thread is unimpressive; aggregate throughput, in trillions of operations per second, is what matters.
+
+CUDA exposes this machine simply. You write a kernel, an ordinary-looking C or C++ function describing what one thread should do, and launch it with a huge number of threads. Each thread uses its built-in identifiers — its position in its block and its block's position in the grid — to find its piece of data. In a vector addition each thread owns one index and adds the two elements there. There is no loop over the array and no explicit thread management; the launch configuration declares the parallelism and the hardware schedules it.
+
+```cuda
+__global__ void add(const float* a, const float* b, float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        c[i] = a[i] + b[i];
+    }
+}
+
+// Launch: enough blocks of 256 threads to cover n elements
+add<<<(n + 255) / 256, 256>>>(d_a, d_b, d_c, n);
+```
+
+## Streaming multiprocessors, warps, and SIMT
+
+The unit of execution is the streaming multiprocessor, or SM, containing arithmetic units, a register file, fast on-chip shared memory, and instruction schedulers. A kernel's thread blocks are distributed among the SMs, each of which can hold several blocks at once, subject to limits on threads, registers, and shared memory.
+
+Threads do not execute independently. The hardware groups them into warps of thirty-two threads, and all thirty-two lanes of a warp execute the same instruction at the same time, each on its own data. NVIDIA calls this SIMT, single instruction, multiple threads. It resembles the SIMD vector units in CPUs, with one important difference: the programming model pretends each thread has its own control flow. When threads in a warp disagree about a branch — some take the if path, others the else path — the hardware serialises the two paths, executing each with the lanes that belong to it masked on and the others masked off. This is branch divergence, and it means a warp pays for every distinct path its threads take. Code where neighbouring threads follow the same path runs at full speed; code where they scatter across branches wastes lanes.
+
+SIMT also makes GPUs latency-hiding rather than latency-reducing machines. When a warp issues a load that takes hundreds of cycles, the scheduler switches to another ready warp instead of stalling. With enough resident warps there is almost always useful work, so arithmetic units stay busy despite slow individual accesses. A CPU uses caches and prediction to minimise one thread's waiting; a GPU keeps so many threads in flight that waiting does not matter.
+
+<Callout title="The one-sentence summary">
+A GPU runs the same kernel function across tens of thousands of threads grouped into thirty-two-lane warps on many streaming multiprocessors, hiding memory latency by switching between ready warps, which makes it superb at throughput-bound parallel work and poor at sequential, branchy code.
+</Callout>
+
+## The memory hierarchy: registers, shared memory, L2, and HBM
+
+Where data lives often determines speed more than arithmetic does. At the top of the hierarchy are registers: each thread's private registers in the SM register file, accessible with essentially no latency but finite, so using many per thread limits how many threads can be resident. Register spills go to off-chip memory despite being called local memory, and are slow.
+
+Next is shared memory, a programmable on-chip scratchpad of typically a few tens to a couple of hundred kilobytes per SM, shared by a block's threads and roughly an order of magnitude faster than off-chip memory. It is the key tool for reuse: a block loads a tile once, synchronises, and every thread reads the tile many times. Matrix multiplication is built on this pattern, since without tiling each element would be fetched repeatedly. Shared memory is split into banks; threads hitting the same bank serialise in a bank conflict.
+
+Below that is a large L2 cache shared by all SMs, then device memory itself: on data-centre cards usually HBM, stacked dies on a very wide interface delivering bandwidth of a few terabytes per second on recent generations. Latency is still hundreds of cycles and capacity typically tens of gigabytes, far less than system RAM. Host memory is reached over PCIe or NVLink, and transfers are slow enough that good programs minimise them, keeping data resident across many launches.
+
+| Memory level | Scope | Typical character | Main use |
+| --- | --- | --- | --- |
+| Registers | One thread | Fastest, very limited per thread | Local variables, accumulators |
+| Shared memory | One thread block | Fast on-chip scratchpad, tens to ~200 KB per SM | Tiling, data reuse, block cooperation |
+| L1 cache | One SM | Hardware-managed cache | Recently used global data |
+| L2 cache | Whole GPU | Larger shared cache, tens of MB class | Reuse across blocks |
+| Device memory (HBM/GDDR) | Whole GPU | Terabytes-per-second class bandwidth, high latency | Main datasets, model weights |
+| Host memory | CPU side | Reached over PCIe/NVLink, comparatively slow | Staging input and output |
+
+## Coalescing, occupancy, and why access patterns dominate
+
+Because warps execute in lockstep, their thirty-two loads are served together. If threads read consecutive addresses, the hardware merges them into a few wide transactions — a coalesced access — and nearly every byte is used. Scattered addresses each fetch their own cache line, wasting most bandwidth; a poorly coalesced kernel can run many times slower doing identical arithmetic. Hence data layout matters enormously, arrays of structures become structures of arrays, and reshaping operations are worth their cost.
+
+Occupancy is the ratio of active warps to the hardware maximum, limited by whichever resource runs out first: threads, registers, or shared memory. More occupancy means more warps to hide latency, but it is a means, not an end — a moderately occupied kernel reusing data in registers can beat a fully occupied one waiting on memory, and shrinking register use to raise occupancy can force spills. Treat it as a diagnostic alongside achieved bandwidth, not a target.
+
+## Tensor cores and the shape of modern AI hardware
+
+Deep learning pushed designers to add specialised matrix units. Tensor cores, introduced in NVIDIA's Volta generation, compute small matrix multiply-accumulate operations in hardware: a warp cooperatively multiplies matrix tiles into an accumulator in one instruction. Since training and inference are dominated by large matrix multiplications, tensor cores deliver several times the regular floating-point throughput for that work, especially at reduced precisions such as FP16, BF16, and FP8, with accumulation kept in higher precision.
+
+Frameworks such as PyTorch therefore express models as matrix multiplications plus element-wise operations, choosing tiles and precisions that keep tensor cores fed. Headline specifications quote very different rates per precision — FP64 for simulation may be a small fraction of the FP8 tensor rate — so judging hardware requires knowing which number matches your workload.
+
+## Kernel launches, streams, and overlapping work
+
+Launching a kernel is not free: driver work and queuing typically take on the order of microseconds, so thousands of tiny kernels can cost more in launches than compute. Frameworks therefore fuse operations, and CUDA graphs capture a launch sequence once and replay it with one submission.
+
+Streams provide concurrency: operations in one stream run in order, but different streams may overlap, so a transfer can proceed while a kernel computes. With pinned host memory, which the GPU transfers directly, a program pipelines work — batch N computing while batch N+1 copies in. Events and barriers coordinate the queues; performance comes from keeping the asynchronous device fed without synchronisation points that drain them.
+
+<Callout title="Bandwidth, not arithmetic, is usually the wall" tone="orange">
+Most real kernels are limited by how fast data can be moved, not by floating-point throughput. Coalesced accesses, shared-memory tiling, keeping data resident on the device, and reduced-precision formats all attack the same problem: every byte fetched from HBM should be used as many times as possible before it is discarded.
+</Callout>
+
+## Why GPUs suit graphics and AI, and where they struggle
+
+Graphics and neural networks share what GPUs were built for: enormous regular, data-parallel arithmetic with predictable access. Shading pixels and multiplying weight matrices by activations map naturally onto warps and tensor cores, and bigger problems simply give the hardware more of what it wants.
+
+The weaknesses mirror the strengths. Sequential dependency chains, pointer chasing, and parsing leave lanes idle; irregular access destroys coalescing; branch-heavy code diverges; small problems cannot fill the device, so launch and transfer costs dominate. Consumer GPUs are deliberately slow at FP64, and the memory ceiling is hard: oversized models must be sharded across GPUs, making communication its own discipline.
+
+The CPU remains better for control flow and decision-dominated work. In practice they cooperate: the CPU orchestrates and handles irregular parts while the GPU crunches the dense numerical core. Understanding CUDA is largely understanding that division of labour and the warp, memory, and occupancy rules governing it.
+
+A useful way to predict performance before writing code is arithmetic intensity: the number of operations performed per byte moved from device memory. Plotting achievable performance against intensity gives the roofline model, where a kernel is either bandwidth-bound on the rising slope or compute-bound under the flat ceiling. Profilers such as Nsight Compute report where a real kernel sits, how much bandwidth it achieves, and whether warps stall on memory, synchronisation, or instruction issue. Most optimisation is then mechanical: raise intensity through reuse, improve coalescing, choose a precision the hardware favours, and only then micro-tune launch geometry. Kernels that look clever but move data carelessly almost always lose to simpler kernels that respect the memory system.
+
+## Key takeaways
+
+- A GPU bets on throughput through massive parallelism, while a CPU bets on making a few instruction streams fast; CUDA launches a kernel function across a grid of thread blocks, each thread computing its own index.
+- Threads execute in warps of thirty-two lanes under SIMT, so divergent branches within a warp are serialised and neighbouring threads should follow the same path.
+- Streaming multiprocessors hide memory latency by switching between resident warps, which is why having enough parallel work matters more than making any single access fast.
+- The memory hierarchy runs from per-thread registers and per-block shared memory through L2 cache to high-bandwidth HBM device memory, with host transfers over PCIe or NVLink kept to a minimum.
+- Coalesced memory access, where a warp reads consecutive addresses, is often the single biggest performance factor; scattered access wastes most of the bandwidth.
+- Occupancy measures how fully an SM is populated and is limited by threads, registers, or shared memory, but it is a diagnostic rather than a goal in itself.
+- Tensor cores accelerate matrix multiply-accumulate at reduced precisions such as FP16, BF16, and FP8, which is why GPUs dominate deep learning and why precision determines headline performance.
+- Kernel launch overhead, streams for overlapping transfers and compute, and CUDA graphs all exist to keep the asynchronous device continuously fed.
+- GPUs excel at regular, data-parallel arithmetic in graphics and AI, and struggle with sequential, branchy, irregular, or small workloads where the CPU remains superior.
+
+<ToolLinks tools={[{name:'Data Size Converter',url:'https://meridianparagon.com/data-size-converter',note:'Convert model sizes, memory capacities, and transfer volumes between units'}, {name:'Percentage Calculator',url:'https://meridianparagon.com/percentage-calculator',note:'Work out occupancy ratios and bandwidth utilisation percentages'}, {name:'Scientific Calculator',url:'https://meridianparagon.com/scientific-calculator',note:'Estimate FLOPS, tile sizes, and arithmetic intensity by hand'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print profiling output and kernel launch configurations'}, {name:'Fake Data Generator',url:'https://meridianparagon.com/fake-data-generator',note:'Generate synthetic datasets for testing kernels and pipelines'}]} />

@@ -1,0 +1,91 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+End-to-end encryption is often described as a single feature, but in a modern messenger it is a stack of separate mechanisms solving separate problems. Messages must be encrypted so the server cannot read them. They must remain protected even if a key is stolen later. The system must recover after a compromise instead of staying broken forever. People must be able to start a conversation with someone who is offline. Groups must work without encrypting every message separately for every member. And all of this must happen while leaking as little metadata as possible about who talks to whom. The Signal Protocol, developed by Open Whisper Systems and now used, in various forms, by Signal, WhatsApp, and others, is the best-known design that tackles all of these at once. It combines three main pieces: identity keys and prekeys for starting sessions, the X3DH key agreement for the first exchange, and the Double Ratchet for ongoing messages, with additional layers such as sealed sender for metadata and sender keys for groups.
+
+## Identity keys: who are you, cryptographically
+
+Every Signal account has a long-term identity key pair, generated on the device. The private half never leaves the device; the public half is uploaded to the server and handed to anyone who wants to message you. Identity keys answer the question of continuity: if the identity key behind a conversation stays the same, you are talking to the same cryptographic endpoint as before, even if the phone number or username display changes. If it changes, something significant happened, perhaps a new phone, perhaps an attacker registering the account elsewhere, and the app warns you.
+
+Identity alone is not enough to start encrypting. If Alice wants to message Bob while Bob is offline, she cannot run an interactive handshake with him. She needs key material Bob published in advance. That is the role of prekeys. Each device uploads a signed prekey, a medium-term key pair whose public half is signed by the identity key, and a batch of one-time prekeys, public keys intended to be used once and then discarded. The server stores these public bundles and gives one to Alice when she starts a session. Because the signed prekey carries the identity signature, Alice can check it really belongs to Bob's identity rather than being substituted by a malicious server, although, as discussed below, she still needs an out-of-band check to be sure the identity key itself is Bob's.
+
+<Callout title="The one-sentence summary">
+The Signal Protocol starts sessions with published prekeys through X3DH, then encrypts every message with fresh keys from the Double Ratchet, giving forward secrecy and recovery after compromise while the server only relays ciphertext.
+</Callout>
+
+## X3DH: starting a session with someone offline
+
+X3DH, Extended Triple Diffie-Hellman, is the initial key agreement. Alice generates a fresh ephemeral key pair and performs several Diffie-Hellman operations combining her identity key, her ephemeral key, Bob's identity key, his signed prekey, and, if available, one of his one-time prekeys. The outputs are fed through a key derivation function to produce a shared secret, from which the initial root key and chain keys for the Double Ratchet are derived. Bob, when he comes online, performs the mirror-image operations with his private keys and Alice's public keys, arriving at the same secret. The first message Alice sends carries the public keys Bob needs to do this, so no round trip is required before she can write.
+
+Each ingredient contributes a property. The identity keys authenticate the parties to each other. The ephemeral and signed-prekey combination gives forward secrecy for the initial exchange, because Alice's ephemeral private key is deleted after use. The one-time prekey adds protection even if Bob's signed prekey is later compromised, since that one-time private key is deleted after the session starts. If one-time prekeys run out, X3DH still works without one, with slightly weaker guarantees, which is why clients replenish them and servers nag devices that run low. Curve25519 is the elliptic curve used for these operations in Signal's implementation, chosen for speed and resistance to implementation mistakes.
+
+## The Double Ratchet: fresh keys for every message
+
+Once a session exists, the Double Ratchet takes over. It is called double because two ratchets turn together. The symmetric-key ratchet advances a chain key with a one-way function for every message: each step produces a message key used to encrypt exactly one message, and the next chain key, from which the previous chain key cannot be recovered. Message keys are deleted after use. The Diffie-Hellman ratchet occasionally mixes in fresh DH outputs: whenever a party receives a new ratchet public key from the other side, they perform a DH operation with their own ratchet private key, feed the result into a root chain, and derive new sending and receiving chains. In practice the parties alternate, each reply bringing a new ratchet key that refreshes the session.
+
+```text
+Root chain ---- DH output ----> new root key + new chain key
+                                  |
+Chain key --KDF--> message key 1  (encrypt, then delete)
+    |
+    +--KDF--> message key 2       (encrypt, then delete)
+    |
+    +--KDF--> message key 3       (encrypt, then delete)
+```
+
+Messages themselves are encrypted with authenticated encryption, so tampering with ciphertext is detected rather than silently garbling plaintext. Headers carrying the sender's current ratchet public key, message number, and previous chain length are authenticated as associated data. Out-of-order delivery, normal in mobile networks, is handled by storing skipped message keys for messages that arrive late, within limits, and deleting them once used or once they age out.
+
+| Mechanism | Problem it solves | Main cost or limit |
+| --- | --- | --- |
+| Identity keys | Continuity of who you are talking to | Key change needs user verification |
+| Signed and one-time prekeys | Starting sessions while peer is offline | Server stores bundles; one-time keys run out |
+| X3DH | Authenticated initial shared secret | First message carries extra public keys |
+| Symmetric ratchet | Per-message keys, forward secrecy | Skipped keys must be stored briefly |
+| DH ratchet | Recovery after compromise | Extra DH operations on replies |
+| Sealed sender | Hides sender identity from server | Delivery tokens and abuse handling get harder |
+| Sender keys (groups) | Efficient group encryption | Weaker forward secrecy within a group epoch |
+
+## Forward secrecy and post-compromise security
+
+Forward secrecy means that compromising a device or key today does not expose messages sent in the past. The Double Ratchet achieves this because message keys are derived through one-way functions and deleted after use; even with the current chain key, an attacker cannot run the chain backwards to recover earlier message keys, and recorded ciphertext from last week stays opaque. This is a major advance over encrypting everything with one long-term key, where a single theft unlocks the entire archive in transit.
+
+Post-compromise security, sometimes called future secrecy or healing, is the mirror property: after a compromise ends, the session becomes secure again. Because each DH ratchet step mixes in fresh randomness from a new private key the attacker does not have, an attacker who copied session state at one moment is locked out again once both parties have ratcheted past that point, provided they are no longer actively interfering. Together these properties bound the damage of a compromise to a window of messages rather than everything before and after. They do not protect messages stored in plaintext on a seized, unlocked phone; endpoint security still matters, and no protocol can fix a compromised endpoint that the attacker continues to control.
+
+## Safety numbers and verifying identity
+
+Encryption to the wrong person is worthless, so Signal lets users verify identity keys out of band. The safety number is a fingerprint derived from both parties' identity keys, shown as digits and as a QR code. Comparing it in person, or through a trusted channel, detects a server or network attacker who substituted keys at registration or first contact. Most users never check, and the design accepts that: trust on first use, with a warning when an identity key changes, protects continuity for everyone and gives careful users a way to get full authentication. Username-based systems add another layer, letting people share a username instead of a phone number, but the underlying identity key, and the safety number derived from it, remain the root of trust.
+
+<Callout title="Encryption is not anonymity" tone="orange">
+The Signal Protocol protects message content extremely well, but a messaging server still sees connection timing, IP addresses, message sizes, and delivery patterns unless extra measures are taken. Content secrecy and metadata privacy are different problems.
+</Callout>
+
+## Sealed sender and metadata limits
+
+Classic encrypted messaging still told the server who sent each message, because delivery required authentication. Sealed sender hides the sender's identity from the server: the sender encrypts a certificate identifying themselves inside the message envelope, and presents an anonymous delivery token derived from the recipient, so the server can deliver without learning which account sent it. The recipient decrypts the certificate and learns who wrote. This reduces the social graph the server can build, though it complicates spam and abuse controls, which is why delivery tokens exist: recipients can block senders by revoking the token relationship.
+
+Honest limits remain. The server knows when a device connects, roughly where from, when messages are delivered, and how large they are. A global network observer can correlate timing. Signal's design minimises stored metadata and the organisation states it keeps very little, but that is partly policy and architecture, not pure mathematics. Claims that any messenger makes users invisible should be treated with suspicion; what the protocol guarantees is about content and keys.
+
+## Group messaging with sender keys
+
+Encrypting a group message separately for each member with pairwise sessions would be expensive in large groups and awkward when members are offline. Signal instead uses sender keys. Each member generates a sender key, a symmetric chain key plus a signing key pair, and distributes it to the group over the existing pairwise encrypted sessions. Messages to the group are then encrypted once with keys ratcheted from the sender's chain and signed, so every member can decrypt and verify authorship. When membership changes, sender keys are rotated so removed members cannot read future messages and new members cannot read the past.
+
+The trade-off is real: within a sender-key epoch, forward secrecy is weaker than in one-to-one Double Ratchet sessions, because group messages share a chain and there is no per-message DH ratchet with each recipient. Compromising a sender key exposes that member's group messages until rotation. This is an engineering compromise for efficiency, and other designs, such as MLS, the Messaging Layer Security standard, aim for stronger group guarantees with tree-based key agreement at the cost of more complexity. Knowing which compromise your app made matters more than the marketing label end-to-end encrypted.
+
+## Multi-device, backups, and the hard edges
+
+People own several devices, and each device is a separate cryptographic endpoint with its own identity and prekeys; a message is encrypted for each of the recipient's devices and the sender's other devices. Linking a new device involves transferring trust from an existing one, typically by scanning a code, rather than the server simply declaring the new device legitimate. Backups are the sharpest edge. A cloud backup encrypted with a key only the user holds preserves end-to-end guarantees but risks permanent loss if the key or recovery code is forgotten. A backup the provider can restore is convenient but breaks the model. Signal historically leaned towards local, encrypted backups and, more recently, optional encrypted cloud backups with user-held recovery keys, accepting that some users will lose history. There is no design that simultaneously offers provider recovery, provider blindness, and no user-held secret; any product claiming all three is hiding a compromise.
+
+The Signal Protocol endures because its compromises are explicit and its core guarantees are strong: sessions start asynchronously, every message uses fresh keys, past messages survive later compromise, sessions heal after compromise ends, and identity can be verified by those who need it. Its limits are equally clear: endpoints, metadata, group epochs, and backups remain hard. Understanding those boundaries is the difference between using encryption as a slogan and using it as engineering.
+
+## Key takeaways
+
+- Identity keys provide continuity; signed and one-time prekeys let sessions start while the recipient is offline.
+- X3DH combines identity, ephemeral, signed-prekey, and one-time-prekey Diffie-Hellman outputs into the initial shared secret without a round trip.
+- The Double Ratchet derives a fresh, deleted-after-use message key per message and periodically mixes in new Diffie-Hellman outputs.
+- Forward secrecy protects past messages after a later compromise; post-compromise security lets sessions heal once fresh ratchet keys are exchanged.
+- Safety numbers, derived from both identity keys, allow out-of-band verification against key substitution.
+- Sealed sender hides sender identity from the server, but timing, size, and connection metadata cannot be eliminated entirely.
+- Groups use sender keys for efficiency, accepting weaker forward secrecy within an epoch until keys rotate on membership change.
+- Multi-device support treats each device as its own endpoint, and backups force an unavoidable choice between recoverability and provider blindness.
+
+<ToolLinks tools={[{name:'Password Generator',url:'https://meridianparagon.com/password-generator',note:'Generate strong unique passwords for accounts and backups'}, {name:'Password Strength Checker',url:'https://meridianparagon.com/password-strength-checker',note:'Check how resistant a password or recovery phrase is'}, {name:'Hash Generator',url:'https://meridianparagon.com/sha-hash-generator',note:'Compute SHA hashes and compare fingerprints'}, {name:'Base64 Encoder',url:'https://meridianparagon.com/base64-encoder',note:'Encode binary key material for safe transport and display'}, {name:'HMAC Generator',url:'https://meridianparagon.com/hmac-generator',note:'Generate keyed hashes to understand message authentication'}]} />

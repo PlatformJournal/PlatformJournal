@@ -1,0 +1,96 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Every computer keeps time with a vibrating crystal and a counter, and every crystal vibrates at a slightly wrong rate. Left alone, two machines that agree today will disagree by seconds within weeks, and systems built on timestamps, leases, and certificates will quietly make wrong decisions. Time synchronisation fights that drift: measuring how far a local clock is from a reference, estimating how fast it gains or loses, and correcting it without breaking software that reads it. The Network Time Protocol, NTP, has done this job for decades using four timestamps and a little algebra.
+
+## Why clocks drift: quartz, temperature, and skew
+
+A computer clock starts with an oscillator, usually a quartz crystal cut to resonate at a nominal frequency such as 32.768 kilohertz for a real-time clock or tens of megahertz for a processor. The hardware counts cycles and software converts counts into seconds. The catch is that the actual frequency is never exactly nominal. Manufacturing tolerance alone can put a cheap crystal off by tens of parts per million, and temperature changes bend the frequency further, as do ageing, supply voltage, and mechanical stress. A frequency error of 20 parts per million sounds tiny until you multiply: 20 microseconds per second becomes about 1.7 seconds per day.
+
+Two related terms matter. Offset is how far a clock's reading is from true time at an instant. Skew is the rate at which that offset changes, the frequency error itself. A clock can have zero offset right now and still be a bad clock if its skew is large, because it will wander away again. Good synchronisation therefore estimates both quantities: it does not merely set the clock, it learns the crystal's personal error and compensates continuously. That is why a well-disciplined machine can stay within milliseconds for hours between corrections, while a machine that is merely reset once a day sawtooths between accuracy and error.
+
+<Callout title="The one-sentence summary">
+Clocks drift because quartz oscillators run at slightly wrong, temperature-sensitive rates, so NTP repeatedly measures offset and delay over the network, estimates each clock's skew, and steers it gently toward reference time.
+</Callout>
+
+## The four-timestamp exchange
+
+NTP's core measurement is beautifully simple. A client sends a request and records the local time it left, T1. The server records when the request arrived, T2, and when its reply left, T3, both in server time. The client records when the reply arrives, T4, in client time. From these four numbers, assuming the network delay is roughly symmetric, the client can estimate both the round-trip delay and the offset between the two clocks.
+
+```text
+Client clock                         Server clock
+     |                                     |
+  T1 | -------- request --------------->   | T2
+     |                                     |  (processing)
+  T4 | <------- reply -----------------   | T3
+     |                                     |
+
+  round-trip delay  d = (T4 - T1) - (T3 - T2)
+  clock offset      o = ((T2 - T1) + (T3 - T4)) / 2
+```
+
+The delay formula subtracts server processing time from total elapsed time on the client. The offset formula averages two estimates of how far ahead the server is. If the path is symmetric, the one-way delays cancel and the estimate is exact. If the request takes 10 milliseconds and the reply 50, the estimate is wrong by half the asymmetry, 20 milliseconds, and no single exchange can detect it. That limit is fundamental to two-way time transfer, which is why NTP filtering prefers low-delay samples: they are usually the least queued and most symmetric.
+
+Here is a worked example. Suppose the client's clock is actually 120 milliseconds behind the server, the one-way network delay is 25 milliseconds each way, and the server spends 2 milliseconds processing. The client sends at its T1 = 1000.000. The request arrives 25 milliseconds later in real time, when the server clock reads 1000.145, so T2 = 1000.145. The server replies at T3 = 1000.147. The reply takes another 25 milliseconds and arrives when the client clock reads T4 = 1000.052. Now compute: delay d = (1000.052 - 1000.000) - (1000.147 - 1000.145) = 0.052 - 0.002 = 0.050 seconds, the true 50-millisecond round trip. Offset o = ((1000.145 - 1000.000) + (1000.147 - 1000.052)) / 2 = (0.145 + 0.095) / 2 = 0.120 seconds. The client learns it is 120 milliseconds behind, exactly right, without ever knowing the one-way delays individually.
+
+## Stratum, reference clocks, and the NTP hierarchy
+
+NTP organises servers into strata, levels of distance from a reference clock. Stratum 0 is the reference itself, an atomic clock or GPS receiver, not a network server. A server attached to one is stratum 1; a machine synchronised to that is stratum 2, and stratum 16 means unsynchronised. The hierarchy keeps load off the best servers and bounds error accumulation. Public NTP pools typically give ordinary machines accuracy of a few to a few tens of milliseconds over the internet, and well under a millisecond on a quiet local network.
+
+Stratum is a statement about topology, not a guarantee of quality. A stratum 2 server on your LAN may serve you far better than a distant stratum 1 server across a congested link, because delay and asymmetry dominate the error budget. Modern NTP implementations therefore weigh several sources, run selection algorithms that identify and reject falsetickers, servers that disagree with the majority, and combine the survivors into a single estimate. Configuring multiple diverse sources is not paranoia; with one source you cannot tell whether it or you is wrong, and with two you cannot tell which one is lying.
+
+## Discipline: slewing, stepping, and learning skew
+
+Knowing the offset is only half the problem; applying the correction safely is the other half. Jumping the clock instantly, called stepping, can move time backwards, breaking timeouts, log ordering, and certificate validity. So daemons prefer slewing: adjusting the clock's rate by up to about 500 parts per million until the offset is absorbed smoothly, with time never going backwards. Stepping is reserved for large initial offsets at boot, before services depend on continuity.
+
+Implementations such as chrony and the classic ntpd wrap this in a control loop. They poll servers at intervals that adapt to stability, filter samples, estimate offset and frequency error, and steer the kernel clock, which on Linux exposes frequency adjustment through the adjtimex system call. chrony is notably good on machines that sleep, roam between networks, or have intermittent connectivity, because it models frequency from sparse samples and can correct quickly after wake. ntpd, the reference implementation, is a mature, conservative daemon tuned for always-on servers. Either way, the daemon's real product is not the current time but a disciplined oscillator: a learned frequency correction that keeps the clock right between polls.
+
+| Concept | Meaning | Typical magnitude |
+| --- | --- | --- |
+| Offset | Clock reading minus true time | Milliseconds on a synced host |
+| Skew | Frequency error of the oscillator | Parts per million |
+| Round-trip delay | Network time excluding server processing | Milliseconds on LAN, tens on WAN |
+| Stratum | Hops from a reference clock | 1 is attached to a reference |
+| Slew limit | Maximum rate adjustment | About 500 ppm |
+| Jitter | Variation in delay or offset samples | Sub-millisecond on good LANs |
+
+## NTP versus PTP: when milliseconds are not enough
+
+Some applications need far better than NTP's milliseconds. Financial trading, industrial control, telecommunications, and synchronised measurement may need microseconds or nanoseconds. The Precision Time Protocol, PTP, defined by IEEE 1588, serves that world. PTP uses hardware timestamping in network interfaces and switches, so timestamps are taken as frames physically leave and enter the wire, removing operating-system scheduling jitter from the measurement. PTP-aware switches act as transparent or boundary clocks, measuring and correcting for the time packets spend inside them. With that hardware support, PTP routinely achieves sub-microsecond synchronisation on a local network.
+
+The trade-off is infrastructure. NTP works over the ordinary internet with no special hardware, which is why it is everywhere. PTP needs a controlled network where every hop cooperates, and it does not traverse the public internet meaningfully. The two protocols also embody different assumptions: NTP assumes an untrusted, asymmetric, best-effort network and squeezes accuracy out of statistics, while PTP assumes an engineered network and squeezes accuracy out of hardware. Choosing between them is really choosing how much of the environment you control.
+
+## Monotonic clocks, wall clocks, and leap seconds
+
+Operating systems expose at least two notions of time, and mixing them up is a classic bug. The wall clock, CLOCK_REALTIME on Linux, is the human time of day; NTP slews and occasionally steps it, so it can jump. The monotonic clock, CLOCK_MONOTONIC, only measures elapsed time from an arbitrary origin and never jumps backwards, though NTP frequency discipline may still adjust its rate slightly. Durations, timeouts, and deadlines must use the monotonic clock; timestamps for humans and cross-machine correlation use the wall clock. Code that computes a timeout from wall-clock readings will eventually hang or fire instantly when a correction lands.
+
+Leap seconds add a wrinkle. Earth rotation is irregular, so occasionally a second is inserted into UTC, producing a minute with 61 seconds and a timestamp ending in 23:59:60 that much software cannot represent. Systems respond by repeating a second, freezing, or smearing: spreading the extra second over hours by running fractionally slow, as Google and Amazon do in their public NTP services. Smearing keeps timestamps representable and monotonic but disagrees with unsmeared UTC by up to a second during the window, so a fleet should pick one policy everywhere.
+
+<Callout title="Asymmetry is the hard limit" tone="orange">
+NTP's offset estimate assumes the request and reply take equally long. Half of any path asymmetry becomes clock error that a single exchange cannot detect, which is why filtering for low-delay samples and using several sources matter more than raw polling frequency.
+</Callout>
+
+## Why distributed systems distrust clocks
+
+Even perfectly synchronised clocks would not make time a safe foundation for correctness, because synchronisation is always approximate and failure modes are silent. A machine can lose its NTP source, drift, be misconfigured, or be stepped by an operator, and its timestamps will look just as confident as correct ones. Distributed algorithms that assume bounded clock error must therefore treat that bound as a load-bearing assumption. Leases are the standard example: a node holds a lease until time T and others wait until T plus the maximum expected skew before taking over, so the safety of the system depends directly on how honest the skew bound is.
+
+Google's Spanner shows what it takes to trust clocks seriously. Its TrueTime API does not return a single time but an interval, earliest and latest, guaranteed to contain true time, backed by atomic clocks and GPS receivers in every datacentre. Transactions wait out the uncertainty interval before committing, trading a few milliseconds of latency for externally consistent ordering. The lesson for everyone else is humbler: use clocks for leases with generous margins, for ordering hints, and for human-facing timestamps, but use logical clocks, version vectors, or consensus when correctness depends on ordering. A timestamp is evidence, not proof.
+
+## Running it well in practice
+
+Operationally, the basics carry most of the value. Run chrony or ntpd on every machine; in virtual machines, do not let host time sync and guest NTP fight, pick one authority. Configure several sources, monitor offset and frequency error, and alert when a host loses synchronisation. In containers, the clock belongs to the host kernel. When debugging a distributed incident, always ask what each machine believed the time was; skewed logs have sent many investigations down false trails, with effects appearing to precede their causes.
+
+None of this needs exotic hardware for ordinary systems. It requires respecting that time is a measurement with error bars, maintained by a control loop over a network that lies asymmetrically. NTP's four timestamps, stratum hierarchy, and gentle slewing turn cheap drifting crystals into a fleet agreeing within milliseconds; knowing where that agreement ends is what separates systems that display time from systems that can reason with it.
+
+## Key takeaways
+
+- Quartz oscillators run at slightly wrong, temperature-sensitive rates, so clocks accumulate offset at a skew measured in parts per million.
+- NTP exchanges four timestamps and computes delay as (T4 - T1) - (T3 - T2) and offset as ((T2 - T1) + (T3 - T4)) / 2, assuming symmetric paths.
+- Half of any request-reply asymmetry becomes undetectable offset error, so filtering low-delay samples and using multiple sources are essential.
+- Stratum counts hops from a reference clock; stratum 1 servers attach to atomic or GPS references, and topology does not guarantee quality.
+- Daemons such as chrony and ntpd discipline the clock by slewing its rate, up to about 500 ppm, reserving steps for large initial corrections.
+- PTP uses hardware timestamping and cooperating switches for sub-microsecond local synchronisation, while NTP works over the open internet.
+- Use monotonic clocks for durations and wall clocks for timestamps; leap seconds are handled by repetition, freezing, or smearing.
+- Distributed systems should treat clock error bounds as load-bearing: leases need margins, and Spanner's TrueTime returns an uncertainty interval rather than a point.
+
+<ToolLinks tools={[{name:'Timestamp Converter',url:'https://meridianparagon.com/unix-timestamp-converter',note:'Convert Unix timestamps when comparing clock readings across hosts'}, {name:'Ping Port Checker',url:'https://meridianparagon.com/ping-port-checker',note:'Check reachability and latency to a time server before blaming drift'}, {name:'IP Lookup',url:'https://meridianparagon.com/ip-lookup',note:'Identify the address and location of an NTP source you are polling'}, {name:'DNS Lookup',url:'https://meridianparagon.com/dns-lookup',note:'Resolve NTP pool hostnames and verify the records they return'}, {name:'Internet Speed Test',url:'https://meridianparagon.com/speed-test',note:'Measure link quality that affects delay and asymmetry in time sync'}]} />

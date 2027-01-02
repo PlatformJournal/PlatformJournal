@@ -1,0 +1,96 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+Most programming languages force a choice about memory. Garbage-collected languages such as Java, Go, and Python free you from manual bookkeeping, but they pay for it with a runtime collector, unpredictable pauses, and extra memory. Languages such as C and C++ give you direct control and no collector, but a single mistake produces a use-after-free, a double free, or a data race that may corrupt data silently and be exploited later. Rust refuses that trade. It has no garbage collector and no manual free calls, yet safe Rust code cannot contain those classic memory errors. The mechanism behind that promise is ownership, enforced at compile time by the borrow checker. Ownership is not a library or a coding style; it is a set of rules about which part of a program is responsible for a value, who may look at it, who may change it, and when it is destroyed. Once those rules click, much of Rust stops feeling arbitrary: the compiler errors, the function signatures, the iterator design, and even the concurrency model all follow from the same small idea.
+
+## The three ownership rules
+
+Ownership can be stated in three sentences. Every value has a single owner, usually a variable. When the owner goes out of scope, the value is dropped, meaning its destructor runs and its resources are released. Ownership can be transferred, called moving, after which the old owner can no longer use the value. That is almost the whole system; everything else is a consequence or an escape hatch.
+
+Consider a heap-allocated string. A `String` owns a buffer on the heap plus a length and capacity on the stack. Assigning it to another variable does not copy the buffer. It moves ownership: the stack words are copied, the original binding is marked invalid by the compiler, and only the new owner will free the buffer at scope exit. There is no double free because there is never a moment with two owners, and there is no use-after-free because the moved-from variable cannot be read again. The same happens when you pass a value to a function by value or return it from one. Moves are cheap, typically a few machine words, regardless of how large the owned heap data is.
+
+```rust
+fn main() {
+    let name = String::from("Meridian");
+    let moved = name;          // ownership moves to `moved`
+    // println!("{name}");     // compile error: value borrowed after move
+    println!("{moved}");       // fine: `moved` is the owner
+    let length = consume(moved); // ownership moves into the function
+    println!("length was {length}");
+} // `length` dropped here; the String was already dropped inside consume
+
+fn consume(s: String) -> usize {
+    s.len()
+} // `s` goes out of scope, buffer freed exactly once
+```
+
+This determinism is called RAII in C++, resource acquisition is initialisation, and Rust generalises it beyond memory. A `File` owns an operating system handle and closes it on drop. A mutex guard owns the right to access locked data and unlocks on drop. A network socket, a database transaction, a temporary directory: all can implement the `Drop` trait so cleanup happens automatically, exactly once, on every path out of scope, including early returns and panics unwinding the stack. There is no need for `finally` blocks or defer statements for ordinary cleanup, and no leak from forgetting, because forgetting is impossible: scope exit is the trigger.
+
+<Callout title="The one-sentence summary">
+Ownership means every value has exactly one owner responsible for destroying it; you may lend values out under strict borrowing rules, and the compiler proves those rules hold before the program ever runs.
+</Callout>
+
+## Copy types: when assignment really does copy
+
+Moving every integer would be unbearable, so Rust has a `Copy` trait for small, plain-data types whose duplication is trivial and safe: integers, floats, booleans, characters, and tuples or arrays made only of `Copy` types. Assigning a `Copy` value duplicates it and leaves the original usable. A type cannot be `Copy` if it owns heap data or implements `Drop`, because then duplication would create two owners of one resource. You can derive `Copy` for your own struct only when every field is `Copy`. This is a deliberate design decision you make per type: is this thing a cheap value like a point coordinate, or a resource like a connection? The compiler enforces whichever answer you give, everywhere, consistently.
+
+## Borrowing: shared and mutable references
+
+Moving ownership into every function would be clumsy, so Rust lets you borrow a value by creating a reference. A shared reference, `&T`, allows reading but not mutation, and many shared references may exist at once. A mutable reference, `&mut T`, allows reading and writing, but it must be exclusive: while a mutable reference is live, no other reference to that value, shared or mutable, may be used. This is often summarised as: either many readers or one writer, never both at the same time.
+
+That rule sounds restrictive until you see what it buys. If a function receives `&mut Vec<i32>`, it knows nobody else can observe or modify that vector during the call, so it can reallocate the buffer, sort in place, or temporarily break invariants without any other code seeing an inconsistent state. If a function receives `&String`, it knows the string cannot change underneath it, so a reference into its bytes stays valid. Aliasing plus mutation is the root of a huge class of bugs, from iterator invalidation in C++ to surprising action-at-a-distance in managed languages. Rust simply bans the combination in safe code, and the borrow checker is the part of the compiler that verifies the ban.
+
+| Form | Meaning | How many at once | Can mutate through it |
+| --- | --- | --- | --- |
+| `T` | Owned value | One owner | Yes, if binding is `mut` |
+| `&T` | Shared borrow | Many | No, except interior mutability |
+| `&mut T` | Exclusive borrow | Exactly one | Yes |
+| `&[T]` / `&str` | Borrowed slice | Many shared, or one mutable | Depends on `mut` |
+| `Box<T>` | Owned heap allocation | One owner | Yes, through the box |
+| `Rc<T>` / `Arc<T>` | Shared ownership, counted | Many owners | No, without interior mutability |
+| `*const T` / `*mut T` | Raw pointer, unsafe | Unchecked | Unchecked, your responsibility |
+
+## Lifetimes: proving references do not dangle
+
+A reference must never outlive the value it points to. Lifetimes are the compiler's way of tracking that. Most of the time lifetimes are inferred and invisible: if you borrow a local variable and use the reference within the same function, the compiler sees the whole picture. Lifetimes become explicit in function signatures when the compiler cannot tell which input a returned reference came from. Writing `fn longest<'a>(x: &'a str, y: &'a str) -> &'a str` does not change any runtime behaviour; it is a contract stating the returned reference is valid for as long as both inputs are valid, so callers cannot keep it past the shorter-lived input. Lifetime annotations never extend a value's life. They only describe relationships the compiler then checks at every call site.
+
+## Slices and views without ownership
+
+Slices, `&[T]` for arrays and vectors and `&str` for text, are borrowed views: a pointer plus a length, owning nothing. A function taking `&str` accepts a literal, a borrowed `String`, or a substring equally. Because a slice is a borrow, the underlying buffer cannot be freed or reallocated while it is in use, removing the classic bug where a view into a growing buffer points at freed memory. Iterators make the same distinction explicit: iterating by reference borrows each element, while iterating by value consumes the collection.
+
+## Interior mutability and shared ownership
+
+Some designs genuinely need shared ownership or mutation through a shared reference: a graph node with several parents, a cache, a callback registry. Rust provides these as library types with explicit costs, rather than weakening the core rules. `Rc<T>` is reference-counted ownership for a single thread; cloning an `Rc` bumps a counter, and the value is dropped when the count reaches zero. `Arc<T>` is the atomic version, safe to share between threads, at the cost of atomic increments. Neither lets you mutate the contents directly, because many owners plus mutation would break the borrowing rule.
+
+Mutation through shared references is called interior mutability. `RefCell<T>` moves borrow checking to runtime for single-threaded code: you call `borrow()` or `borrow_mut()`, and violating the many-readers-or-one-writer rule panics instead of failing to compile. `Cell<T>` does the same for `Copy` values by copying in and out. For threads, `Mutex<T>` and `RwLock<T>` provide interior mutability with locking, and atomic types handle simple counters and flags. Combining them is common: `Arc<Mutex<T>>` is shared, thread-safe, mutable state, with every cost visible in the type. The key point is that these are opt-in, localised, and auditable. The default remains compile-time checking with zero runtime cost.
+
+<Callout title="Fighting the borrow checker usually means the design is unclear" tone="orange">
+Most borrow-checker errors are not compiler pedantry. They point at a real question: who owns this, and who is allowed to change it right now? Answering that question in the types usually fixes the error and improves the design at the same time.
+</Callout>
+
+## How this prevents data races and use-after-free
+
+Use-after-free is prevented because a reference cannot outlive its owner, a moved value cannot be used, and dropping happens exactly once. Double free is prevented because there is one owner. Null dereference is prevented because references are never null. Buffer overflows are prevented by bounds checks on indexing, with iterators and slices usually letting the compiler remove those checks when it can prove safety.
+
+Data races get the same treatment, and this is where Rust goes beyond memory safety into what it calls fearless concurrency. A data race is two threads accessing the same memory concurrently, at least one writing, without synchronisation. The borrowing rules already forbid aliasing plus mutation within a thread; two marker traits extend the guarantee across threads. `Send` means a type can be transferred to another thread. `Sync` means it can be shared between threads by reference. The compiler derives these automatically from a type's fields, so `Rc` is neither `Send` nor `Sync` because its counter is not atomic, while `Arc<Mutex<T>>` is both. If you try to share unsynchronised mutable state between threads, the program does not compile. Entire categories of heisenbugs become type errors with file and line numbers.
+
+## The unsafe boundary
+
+Safe Rust is not the whole language. An `unsafe` block lets you dereference raw pointers, call foreign C functions, access mutable statics, and implement unsafe traits. This is how the standard library builds vectors, hash maps, and locks internally while presenting safe interfaces externally. Unsafe does not switch off the borrow checker; it adds a few extra capabilities and shifts responsibility for their correctness to you. Good Rust style keeps unsafe code small, wraps it in a safe abstraction, and documents the invariants it relies on. Tools such as Miri can interpret programs to detect undefined behaviour in unsafe code during testing. The honest summary is that Rust does not eliminate trust; it concentrates trust into small, reviewable places instead of spreading it across every line.
+
+## Common fights and how to fix them
+
+Beginners meet a predictable set of errors. Borrowing a value and then mutating it while the borrow is still used: shorten the borrow, copy the needed data out first, or restructure so the read finishes before the write. Holding a reference into a collection while inserting into it: use indices instead of references, split the collection with methods such as `split_at_mut`, or use the entry API for maps. Returning a reference to a local variable: return an owned value instead, or accept a buffer from the caller. Needing two mutable references into different parts of one struct: destructure the fields, or split the struct into smaller pieces so the compiler can see the fields are disjoint. Self-referential structs, where one field points into another, are genuinely hard; the usual answers are indices into a vector, `Rc` with `RefCell`, or restructuring to avoid the cycle. In each case the fix is a design clarification, not a trick to appease the compiler, and experienced Rust programmers read these errors as design feedback.
+
+## Key takeaways
+
+- Every value has one owner; when the owner leaves scope the value is dropped exactly once, which gives deterministic RAII cleanup for memory, files, locks, and sockets.
+- Assignment and passing by value move ownership for resource types, while `Copy` types duplicate cheaply and `Clone` makes expensive copies explicit.
+- Borrowing allows many shared references `&T` or one exclusive mutable reference `&mut T`, never both at once, banning aliasing plus mutation in safe code.
+- Lifetimes are compile-time contracts proving references never outlive their owners; they change no runtime behaviour and are usually inferred.
+- Slices such as `&[T]` and `&str` are non-owning views whose validity the borrow checker guarantees while they are in use.
+- `Rc`, `Arc`, `RefCell`, `Cell`, and `Mutex` provide shared ownership and interior mutability as explicit, opt-in costs instead of weakening the core rules.
+- The `Send` and `Sync` traits extend the same guarantees across threads, turning data races into compile errors.
+- `unsafe` concentrates trust into small auditable regions, letting safe abstractions be built without spreading unchecked code everywhere.
+
+<ToolLinks tools={[{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format Rust snippets and ownership examples for readability'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test regular expressions before embedding them in Rust code'}, {name:'JSON Formatter',url:'https://meridianparagon.com/json-formatter',note:'Pretty-print JSON payloads your Rust services produce'}, {name:'Gitignore Generator',url:'https://meridianparagon.com/gitignore-generator',note:'Generate ignore rules for Cargo build artefacts'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare code revisions while refactoring ownership'}]} />

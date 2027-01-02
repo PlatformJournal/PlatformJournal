@@ -1,0 +1,111 @@
+import { Callout } from '@/components/Callout';
+import { ToolLinks } from '@/components/ToolLinks';
+
+React is often described as a library for building interfaces from components, but that hides the machinery that makes it interesting. When state changes, React does not immediately rewrite the page. It builds a description of what the interface should look like, compares it with the previous description, decides which parts of the real DOM must change, and only then applies those changes. Since React 16, that work has been organised by an architecture called Fiber, which breaks rendering into small units that can be prioritised, paused, resumed, or discarded. Understanding elements, reconciliation, Fibers, lanes, hooks, and concurrent features explains both why React feels declarative and why certain performance problems appear exactly where they do.
+
+## Elements, components, and instances
+
+A React element is a plain, immutable description of something to render: a type, some props, and children. JSX is only syntax for creating such descriptions. Writing a button in JSX does not create a DOM node, and writing a component in JSX does not run that component yet. Elements are cheap values, recreated on every render, not live objects with identity of their own.
+
+A component is a function that receives props and returns elements. Its instance is the internal, stateful counterpart React maintains across renders for a particular position in the tree. State therefore lives neither in your function nor in the element, but on that internal instance. When a counter re-renders, React calls the function again while reusing the underlying Fiber and its hook state, as long as the new element corresponds to the same component as before. If the type or key changes, that correspondence breaks, the old state is discarded, and a fresh instance begins.
+
+```jsx
+function Counter({ label }) {
+  const [count, setCount] = useState(0);
+  return (
+    <button onClick={() => setCount(c => c + 1)}>
+      {label}: {count}
+    </button>
+  );
+}
+
+const view = (
+  <section>
+    <Counter label="Apples" />
+    <Counter label="Oranges" />
+  </section>
+);
+```
+
+## Reconciliation and the role of keys
+
+Reconciliation compares the new element tree with the previous one to find the changes needed. A fully general tree-diffing algorithm would be too expensive for interactive interfaces, so React uses heuristics that match how applications are normally written. If two elements at the same position have different types, React assumes their subtrees are unrelated, tears down the old one, and builds the new one from scratch. If they have the same type, it keeps the existing DOM node or component instance and updates only changed props, attributes, and children.
+
+Children are matched largely by order, which is where keys matter for lists. A key is a stable identifier for siblings that tells React which item is which across insertions, deletions, and reordering. Without keys, or with array indexes as keys for a reorderable list, React may reuse the wrong instance: text typed into an input jumps to another row, or a checkbox state moves to the wrong record. React preserved state faithfully, but for a position you accidentally said represented a different item. Keys are scoped to siblings, are not passed as props, and should come from the data, such as a database identifier. Random keys generated during render force remounts on every render, losing focus and state. Changing a key deliberately can also reset a component, such as clearing a form.
+
+## Fiber: interruptible units of work
+
+Before Fiber, React rendered recursively and synchronously, so updating a large tree could block the main thread and make typing or scrolling feel frozen. Fiber reimplemented the reconciler around a linked tree of Fiber nodes, one for each component instance, host element, text node, and internal kind of work. Each Fiber stores its type, props, state, effects, child, sibling, and parent pointers, plus an alternate pointer to its counterpart in the other tree.
+
+That alternate enables double buffering. React keeps a current tree matching what is on screen and builds a work-in-progress tree for the next update, reusing Fibers where possible. If that work is interrupted or superseded, the unfinished tree can be abandoned without touching the DOM, because nothing visible has changed. Only a completed work-in-progress tree is committed and becomes current. Because each Fiber is a unit of work, React can pause between units to let the browser paint or to handle something more urgent. This is cooperative scheduling on one thread, not parallel rendering across cores: a single very expensive component can still block the main thread, but React gains decision points between components.
+
+<Callout title="The one-sentence summary">
+React turns state changes into element descriptions, reconciles them by type, position, and key, renders into a work-in-progress Fiber tree that can be paused or discarded, and commits only the necessary DOM changes.
+</Callout>
+
+## Lanes: not every update is equal
+
+Concurrent React needs to express that updating an input as you type is more urgent than rendering a large filtered list. Internally this uses lanes, a bitmask-based system of priority levels assigned to updates. Each Fiber records which lanes have pending work in its subtree, and the scheduler renders the highest-priority lanes first.
+
+A practical consequence is that React may render a component more than once, and may throw away a partially rendered low-priority tree when urgent work arrives. Rendering must therefore be pure: given the same props and state, it should return the same description and cause no side effects. Mutating external variables, fetching, or writing to the DOM during render produces bugs that are hard to reproduce precisely because renders can repeat or never become visible. Side effects belong in event handlers and effects, which run after commit.
+
+## Render phase versus commit phase
+
+In the render phase, React calls components, computes state from hooks, reconciles children, and builds the work-in-progress tree. It is interruptible and may never become visible. In the commit phase, React applies the result: inserting, updating, and removing DOM nodes, attaching refs, running layout effects synchronously before paint, and scheduling passive effects after paint. Commit is not interruptible in the same way, because the user must never see a half-updated interface.
+
+| Phase | What happens | Interruptible | Side effects |
+| --- | --- | --- | --- |
+| Render | Call components, reconcile, build work-in-progress tree | Yes | No, must stay pure |
+| Commit: mutation | Apply DOM insertions, updates, deletions | No | React applies changes |
+| Commit: layout | Layout effects and refs before paint | No | Measuring and adjusting layout |
+| Passive effects | Effects after the browser paints | Scheduled separately | Subscriptions, fetching triggers |
+
+This split explains common surprises. Rendering does not mean a component appeared on screen, while an effect running means its render committed. Measuring the DOM during render is wrong because the new layout does not exist yet; layout effects exist for that, and overusing them blocks paint. Ordinary effects run after paint, suiting subscriptions, but correcting visible layout there can flash the uncorrected frame.
+
+## Hooks and state update queues
+
+Hooks work because React stores hook state in a list on the Fiber, in call order. Each render, useState, useEffect, and useMemo advance to the next slot for that component. That is the mechanical reason hooks must be called unconditionally at the top level: skipping one shifts every later hook into the wrong slot.
+
+State updates are queued, not applied immediately. A setter schedules an update with a lane, and React processes the queue during rendering, applying functional updates in order. Reading a state variable right after setting it therefore gives the old value: the variable is a snapshot from the current render, not a live cell. Functional updates matter when the next value depends on the previous one and updates are batched, as React batches setters so several normally produce one re-render. Effects are stored per Fiber with dependency arrays, compared by object identity after commit. Missing dependencies cause stale closures, because each render creates new closures capturing that render's values; unstable object dependencies cause effects to re-run constantly.
+
+## Transitions and Suspense
+
+Transitions mark an update as non-urgent. Wrapping a state update in startTransition tells React to keep the current interface responsive while the resulting render proceeds interruptibly. In a search box, typing updates the input immediately while rendering heavy results is a transition that may lag slightly. The useTransition hook exposes a pending flag for a subtle indicator instead of replacing content with a spinner.
+
+Suspense handles components whose data or code is not ready. A component can suspend, and React shows the nearest boundary's fallback while the rest of the tree stays alive. During a transition, React can keep the previous screen visible until the new one is ready, avoiding a collapse into spinners on every navigation. Suspense does not fetch data itself; it is a coordination mechanism that data libraries and frameworks integrate with. None of these make slow code fast; they change the order and visibility of work so urgent interactions win.
+
+## Memoization and its limits
+
+By default, children re-render when a parent does, even with unchanged props, and for most interfaces that is fine because rendering is usually cheaper than DOM mutation. React.memo lets React skip rendering a component whose props are shallowly equal to last time. useMemo caches an expensive computed value, and useCallback caches a function identity, mainly useful when passed to a memoized child or used as an effect dependency.
+
+Memoization is a trade, not a free win. It adds comparison cost, memory retention, and complexity, and it silently fails when props are new objects created inline each render, because shallow equality never holds. Structural fixes usually come first: keep state as low in the tree as possible so updates re-render smaller subtrees, separate expensive lists from frequently changing inputs, and measure with the React DevTools profiler before optimising.
+
+<Callout title="Purity makes concurrency safe" tone="orange">
+Because React may pause, repeat, or discard renders, rendering must be a pure function of props and state. Fetching, mutating external data, or touching the DOM during render breaks under concurrent features even when simple synchronous cases seem fine.
+</Callout>
+
+## Server Components, briefly
+
+React Server Components, supported by some frameworks, run only on the server and send a serialised description of their output to the client. They can reach databases directly and keep large dependencies out of the browser bundle, but they cannot use state, effects, event handlers, or browser APIs. Client Components are the familiar interactive kind, sitting beyond a marked boundary, and props crossing from server to client must be serialisable.
+
+This differs from traditional server-side rendering, where the same components render to HTML on the server and then hydrate in the browser, attaching handlers and state to existing markup. Hydration mismatches arise when server HTML and the first client render disagree, through dates, random values, or browser-only APIs used during render. Server Components reduce how much code hydrates at all, at the cost of that serialisation boundary.
+
+## Common performance pitfalls
+
+Most React performance problems are not the virtual DOM being slow. They are rendering too much, too often, or doing expensive work in the wrong place. State held at the root re-renders the whole tree on every keystroke. Context behaves similarly: when a context value changes, every consumer re-renders, so mixing frequently changing and stable values in one context forces unrelated updates. Splitting contexts by rate of change, or moving state down, often helps more than memoization.
+
+Large lists are the other classic case: ten thousand rows mean ten thousand Fibers and DOM nodes, and no scheduling trick makes that cheap, so windowing or pagination is the real fix. Sorting big arrays in render repeats on every render, including discarded ones. Effects that set state unconditionally loop. Reading and writing DOM measurements in effects forces synchronous reflow. The reliable habit is to profile first: DevTools shows which components rendered, for how long, and why, which usually points to a structural answer. React rewards tree structures that reflect how data actually changes, and punishes treating every update as equally urgent.
+
+## Key takeaways
+
+- Elements are immutable descriptions, components are functions returning elements, and state lives on the Fiber matched by type, position, and key.
+- Reconciliation rebuilds on type change, updates in place on the same type, and relies on stable keys for list identity.
+- Fiber breaks rendering into units of work with double buffering, so unfinished trees can be paused or discarded safely.
+- Lanes encode priority, letting urgent input interrupt transitions and background work.
+- Render must stay pure because it may repeat or never commit; DOM changes and effects belong to commit and after.
+- Hooks are stored in call order, state updates are queued snapshots, and effects capture their render's values.
+- Transitions keep interfaces responsive during heavy updates, and Suspense coordinates loading at boundaries.
+- Memoization helps only with stable props and genuinely expensive rendering; state placement and list windowing matter more.
+- Server Components run only on the server without interactivity, unlike server rendering followed by hydration.
+
+<ToolLinks tools={[{name:'Code Beautifier',url:'https://meridianparagon.com/code-beautifier',note:'Format JSX and component code for readability'}, {name:'JavaScript Minifier',url:'https://meridianparagon.com/javascript-minifier',note:'Minify JavaScript bundles and inspect the size saving'}, {name:'JSON to TypeScript',url:'https://meridianparagon.com/json-to-typescript',note:'Turn API JSON responses into TypeScript types for props'}, {name:'Code Diff Checker',url:'https://meridianparagon.com/code-diff-checker',note:'Compare component versions to spot rendering changes'}, {name:'Regex Tester',url:'https://meridianparagon.com/regex-tester',note:'Test regular expressions used in input validation'}]} />
